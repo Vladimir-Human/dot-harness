@@ -1,7 +1,7 @@
 {
   "name": "@vladimir-human/dot-harness",
   "version": "0.1.1",
-  "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification. Unofficial independent open-source project; not affiliated with OpenAI or Graphviz.",
+  "description": "Local zero-dependency Node 24 CLI and Agent Skill for offloading sharded code reviews to OpenAI Dots (chatgpt.com/dots) parallel subagents: secret-screened packs, SQLite WAL queue, watcher, and SHA-256 citation verification. Unofficial independent project; not affiliated with OpenAI or Graphviz.",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -17,6 +17,10 @@
     "url": "https://github.com/Vladimir-Human/dot-harness/issues"
   },
   "keywords": [
+    "openai-dots",
+    "gpt-6-3-astra",
+    "codex",
+    "subagents",
     "agent-skills",
     "skill-md",
     "code-audit",

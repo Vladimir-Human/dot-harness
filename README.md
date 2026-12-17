@@ -6,7 +6,9 @@
 
 A code reviewer cites a line you can't find. Did the file change, or was the line never there?
 
-For anchored reviews (`audit-findings-v2`), `dot-harness` checks cited paths, line bounds, and SHA-256 digests against the manifest you staged, and checks live workspace drift separately when `--root` is passed. Run it on reports from a colleague, a local model, or a hosted assistant; a real line can still support a bad argument, so read the cited code before acting.
+**`dot-harness` is a local, zero-dependency Node 24 CLI and Agent Skill built for offloading heavy sharded code reviews and audits to OpenAI Dots (`chatgpt.com/dots`) parallel subagents** — while working equally well with any cloud assistant, local model, or human reviewer. As of December 2026, OpenAI Dots runs its parallel subagents (such as `GPT-6.3 Astra` / `GPT-6.2 Astra` in `max`, `sharded`, or `persistent` modes) in a separate cloud workspace pool that does not burn your local Codex CLI 5h/weekly quota — making it an effective "practically unlimited" offload lane under current OpenAI limits (subject to OpenAI's live terms and quotas).
+
+Instead of pasting huge diffs into a web chat by hand and hoping line numbers are real, `dot-harness` packs secret-screened, line-numbered slices with pinned `manifest.json` SHA-256 digests (`dot-stage`), tracks multi-slice handoffs in an optional SQLite WAL queue (`dot-queue`), watches your local output directory until every slice settles (`dot-watch`), and checks cited paths, line bounds, and SHA-256 hashes against the staged snapshot while isolating live workspace drift with `--root` (`dot-triage --strict`). A real line can still support a bad argument, so read the cited code before acting.
 
 <p><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-replay-dark.svg">
@@ -14,7 +16,31 @@ For anchored reviews (`audit-findings-v2`), `dot-harness` checks cited paths, li
   <img src="docs/assets/hero-replay-light.svg" width="680" alt="Terminal replay of dot-harness: secret and witness scan clears with zero hits, dot-stage pins a git-tree HEAD snapshot and manifestSha256, dot-watch verifies nlink==1 and 3-second SHA-256 settlement, dot-triage --strict verifies END_OF_REPORT and file:line SHA anchors, and the pipeline finishes BATCH_VALID with exit 0.">
 </picture></p>
 
-*Independent offline CLI; not affiliated with OpenAI or Graphviz. Originally built for manual file handoffs to isolated web/cloud assistants, it works with any human reviewer, local model, or hosted assistant — no cookies, `auth.json`, or undocumented private APIs (full trademark notice below).*
+*Independent, unofficial offline CLI; not affiliated with OpenAI or Graphviz. Works strictly with local files and manual prompt handoffs into your signed-in OpenAI Dots session or any other reviewer — zero browser cookies, zero `auth.json` reads, zero undocumented private APIs, and zero limit or CAPTCHA bypasses (full notice below).*
+
+## Why use `dot-harness` with OpenAI Dots (`chatgpt.com/dots`)
+
+Running multi-file audits directly in OpenAI Dots by hand breaks down fast: giant prompts exceed the composer cap, secrets slip into copy-pasted diffs, parallel subagents overwrite or truncate output files, and local edits make returned line numbers stale. `dot-harness` turns your signed-in Dots room into a clean, repeatable multi-subagent pipeline:
+
+1. **Stage sharded, secret-screened slices + a compact prompt** (`<= 4,096` bytes so nothing clips in the Dots composer, pinned by `manifestSha256`):
+
+```sh
+dot-stage \
+  --root ./my-repo \
+  --diff ./my-repo \
+  --mode sharded --slices 4 \
+  --delivery local-disk --local-out ../dot-sink \
+  --compact-prompt \
+  --out ../dot-stage \
+  --task "Audit error handling, concurrency, and security boundaries"
+```
+
+2. **Paste `../dot-stage/prompt-sharded.md` into your OpenAI Dots chat** (point Dots at the local staged pack/manifest paths on your machine or attach the staged packs) and let Dots fan out parallel subagents across slices `1..4` (or run `--mode persistent` with `--exit-criterion` for deep single-thread work).
+3. **Wait and verify mechanically on disk** — `dot-watch` waits for every expected slice (`>= 3,000 ms` SHA-256 quiescence + `<!-- END_OF_REPORT -->`), then `dot-triage --strict --separate-drift` proves every cited `file:line` and SHA-256 against `manifest.json` (`exit 0` valid, `exit 2` hallucinated/tampered, `exit 3` local disk drift):
+
+```sh
+dot-watch --manifest ../dot-stage/manifest.json --report-dir ../dot-sink --root ./my-repo --separate-drift
+```
 
 The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed **and untracked** files plus a synthetic unified diff patch — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift.
 
