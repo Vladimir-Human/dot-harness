@@ -678,3 +678,131 @@ test('non-destructive --clip handling, self-contained symlink invocation, oversi
   assert.equal(JSON.parse(dryCli.stdout).results[0].action, 'would-install');
   assert.equal(existsSync(path.join(scratchRoot, 'cli-dry-dest')), false);
 });
+
+test('pub-w26 regressions: --root with --diff refusal, compact prompt --root/persistent stop rule, disjoint sliceFileAssignments, screening wording, blocked --needle-file names, and CLI help', () => {
+  const repo = path.join(scratchRoot, 'w26-repo');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n', 'utf8');
+  writeFileSync(path.join(repo, 'src', 'b.mjs'), 'export const b = 2;\n', 'utf8');
+  gitIsolated(repo, ['init', '-b', 'main']);
+  gitIsolated(repo, ['config', 'user.email', 'test@example.com']);
+  gitIsolated(repo, ['config', 'user.name', 'Test User']);
+  gitIsolated(repo, ['add', '.']);
+  gitIsolated(repo, ['commit', '-m', 'init']);
+  writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 10;\n', 'utf8');
+
+  // [P1-3] Reject --root combined with --diff alone (exit 1 UsageError), while allowing --diff alone.
+  const diffRootCli = runStage([
+    '--diff', repo,
+    '--root', repo,
+    '--out', path.join(scratchRoot, 'out-diff-root-refused'),
+  ]);
+  assert.equal(diffRootCli.status, 1, diffRootCli.stdout + diffRootCli.stderr);
+  assert.match(diffRootCli.stderr, /--root does not scope --diff/i);
+  assert.equal(existsSync(path.join(scratchRoot, 'out-diff-root-refused')), false);
+
+  const diffOnlyRes = stageDotPack({
+    diff: repo,
+    out: path.join(scratchRoot, 'out-diff-only-ok'),
+  });
+  assert.ok(diffOnlyRes.manifest.files.length >= 1);
+
+  // [P1-5] Compact audit-findings-v2 prompts include --root <repo> in HOST WILL RUN and stay <= 4096 bytes.
+  const sink = path.join(scratchRoot, 'w26-sink');
+  mkdirSync(sink, { recursive: true });
+  const compactLocal = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs')],
+    root: repo,
+    mode: 'sharded',
+    slices: 1,
+    delivery: 'local-disk',
+    localOut: sink,
+    compactPrompt: true,
+    out: path.join(scratchRoot, 'out-compact-local'),
+  });
+  const compactLocalText = readFileSync(compactLocal.promptPath, 'utf8');
+  assert.ok(Buffer.byteLength(compactLocalText, 'utf8') <= MAX_COMPACT_PROMPT_BYTES);
+  assert.match(compactLocalText, /dot-triage --report-dir <local-out> --manifest manifest\.json --root <repo> --strict/);
+
+  const compactCloud = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs')],
+    root: repo,
+    mode: 'deep',
+    delivery: 'cloud-chat',
+    compactPrompt: true,
+    out: path.join(scratchRoot, 'out-compact-cloud'),
+  });
+  const compactCloudText = readFileSync(compactCloud.promptPath, 'utf8');
+  assert.ok(Buffer.byteLength(compactCloudText, 'utf8') <= MAX_COMPACT_PROMPT_BYTES);
+  assert.match(compactCloudText, /dot-triage --report <reply\.md> --manifest manifest\.json --root <repo> --strict/);
+
+  // [P2-1] Compact persistent prompt includes bounded stop rule (with and without --exit-criterion) and stays <= 4096 bytes.
+  const compactPersDefault = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs')],
+    root: repo,
+    mode: 'persistent',
+    compactPrompt: true,
+    out: path.join(scratchRoot, 'out-compact-pers-default'),
+  });
+  const compactPersDefaultText = readFileSync(compactPersDefault.promptPath, 'utf8');
+  assert.ok(Buffer.byteLength(compactPersDefaultText, 'utf8') <= MAX_COMPACT_PROMPT_BYTES);
+  assert.match(compactPersDefaultText, /\[SPECIFY EXIT CRITERION\]\. Stop once criterion holds or after 3 failed hypotheses\./);
+
+  const compactPersCustom = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs')],
+    root: repo,
+    mode: 'persistent',
+    exitCriterion: 'npm test exits 0',
+    compactPrompt: true,
+    out: path.join(scratchRoot, 'out-compact-pers-custom'),
+  });
+  const compactPersCustomText = readFileSync(compactPersCustom.promptPath, 'utf8');
+  assert.ok(Buffer.byteLength(compactPersCustomText, 'utf8') <= MAX_COMPACT_PROMPT_BYTES);
+  assert.match(compactPersCustomText, /exit criterion: npm test exits 0\. Stop once criterion holds or after 3 failed hypotheses\./);
+
+  // [P2-2] Overlapping explicit sliceFileAssignments refused fail-closed with slice-assignment-overlap (exit 2).
+  assert.throws(
+    () => stageDotPack({
+      files: [path.join(repo, 'src', 'a.mjs'), path.join(repo, 'src', 'b.mjs')],
+      root: repo,
+      mode: 'sharded',
+      slices: 2,
+      sliceFileAssignments: [['src/a.mjs'], ['src']],
+      out: path.join(scratchRoot, 'out-slice-overlap'),
+    }),
+    (err) => err.exitCode === 2 && err.reason === 'slice-assignment-overlap' && err.target === 'src/a.mjs',
+  );
+
+  // [P2-3] Full prompt screening wording accurately qualifies redaction on manifest.redacted.
+  const fullPromptText = readFileSync(diffOnlyRes.promptPath, 'utf8');
+  assert.match(fullPromptText, /pre-screened against supported secret patterns \(and redacted only when manifest\.redacted is true\)/);
+  assert.doesNotMatch(fullPromptText, /pre-screened and secret-scrubbed/);
+
+  // [P2-4] Blocked credential filenames on --needle-file fail closed exit 2 before reading.
+  const blockedNeedleDir = path.join(scratchRoot, 'blocked-needles');
+  mkdirSync(blockedNeedleDir, { recursive: true });
+  for (const badName of ['auth.json', '.env']) {
+    const badPath = path.join(blockedNeedleDir, badName);
+    writeFileSync(badPath, 'super-secret-needle-value\n', 'utf8');
+    const cliRes = runStage([
+      '--files', path.join(repo, 'src', 'b.mjs'),
+      '--root', repo,
+      '--needle-file', badPath,
+      '--out', path.join(scratchRoot, `out-bad-needle-${badName.replace(/[^a-z]/g, '')}`),
+    ]);
+    assert.equal(cliRes.status, 2, `Expected exit 2 for --needle-file ${badName}, got ${cliRes.status}: ${cliRes.stderr}`);
+    const errJson = JSON.parse(cliRes.stderr);
+    assert.equal(errJson.reason, 'blocked-filename');
+    assert.equal(errJson.target, '<needle-file>');
+    assert.doesNotMatch(cliRes.stderr, /super-secret-needle-value/);
+  }
+
+  // [P2-5] CLI --help reflects updated flag contracts.
+  const helpCli = runStage(['--help']);
+  assert.equal(helpCli.status, 0);
+  assert.match(helpCli.stdout, /synthetic unified diff when tracked diffs exist/);
+  assert.match(helpCli.stdout, /not used by --diff/);
+  assert.match(helpCli.stdout, /not created by standalone dot-stage/);
+  assert.match(helpCli.stdout, /count must match actual staged slices/);
+  assert.match(helpCli.stdout, /actual count bounded by staged files/);
+});

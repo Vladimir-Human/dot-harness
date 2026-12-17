@@ -292,6 +292,21 @@ export async function watchDotBurst({
       };
     }
     canonicalRoot = rootCheck.canonicalPath;
+    if (isWithinRoot(canonicalReportDir, canonicalRoot) || isWithinRoot(canonicalRoot, canonicalReportDir)) {
+      return {
+        exitCode: 2,
+        ok: false,
+        reason: 'REPORT_DIR_OVERLAPS_ROOT',
+        validatorVersion: VALIDATOR_VERSION,
+        contract: effectiveContract,
+        manifestSha256,
+        hardFailures: [{
+          file: '--report-dir',
+          reason: 'report-dir-overlaps-root',
+          detail: 'Refused: --report-dir sink must be disjoint from --root target repository',
+        }],
+      };
+    }
   }
 
   const forbiddenControlRoots = [canonicalReportDir, canonicalRoot].filter(Boolean);
@@ -1434,18 +1449,18 @@ function usageText() {
     '  --expected-manifest-sha256 <hex>   Optional 64-hex SHA-256 pin for --manifest (exit 2 on mismatch)',
     '  --report-dir <dir>                 Attempt sink directory (strictly read-only; zero sidecars written)',
     '  --receipt-dir <dir>                Trusted control-plane dir for per-slice and batch JSON receipts (must be disjoint from --verified-dir, --report-dir, --root)',
-    '  --verified-dir <dir>               Trusted control-plane dir for exclusive immutable verified copies (must be disjoint from --receipt-dir, --report-dir, --root)',
+    '  --verified-dir <dir>               Trusted control-plane dir for exclusive write-once, SHA-256-verified copies (must be disjoint from --receipt-dir, --report-dir, --root)',
     '  --root <dir>                       Optional live workspace root for drift checks',
-    '  --contract <kind>                  audit-findings-v2 (default) | design-md | heal-v2',
+    '  --contract <kind>                  audit-findings-v2 | design-md | heal-v2 (defaults to manifest.contract, fallback audit-findings-v2)',
     '  --scan-ms <ms>                     Periodic fallback scan interval (default: 5000)',
     '  --settle-ms <ms>                   (dev,ino,size,sha256) quiescence window (default: 3000; >= 3000 required in publish mode)',
     '  --soft-stall-sec <sec>             Soft stall warning with 0 files (default: 360)',
     '  --partial-stall-sec <sec>          Soft stall warning after first file arrives (default: 300)',
     '  --timeout-sec <sec>                Soft deadline returning exit 4 (default: 720)',
-    '  --separate-drift                   Return exit 3 (DRIFT_ONLY) strictly on pure workspace drift',
+    '  --separate-drift                   Return exit 3 (DRIFT_ONLY) strictly on pure workspace drift (requires --root)',
     '  --allow-crlf                       Allow CRLF line endings (default: strict LF-only)',
     '  --once                             Single non-publishing inspection pass (exit 0/2/3/4)',
-    '  --json                             Emit structured JSON output on every exit code',
+    '  --json                             Emit structured JSON output on every exit code (except -h/--help)',
   ].join('\n');
 }
 
@@ -1472,7 +1487,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       throw new Error('Both --manifest <file> and --report-dir <dir> are required');
     }
     if (!existsSync(opts.manifest)) throw new Error(`Manifest file not found: ${opts.manifest}`);
-    const allowShortSettle = process.env.DOT_HARNESS_ALLOW_SHORT_SETTLE === '1';
     const res = await watchDotBurst({
       manifestPath: opts.manifest,
       expectedManifestSha256: opts.expectedManifestSha256,
@@ -1489,7 +1503,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       separateDrift: opts.separateDrift,
       allowCrlf: opts.allowCrlf,
       once: opts.once,
-      allowShortSettle,
+      allowShortSettle: false,
       onSoftStall: (ev) => {
         process.stderr.write(`${JSON.stringify(ev)}\n`);
       },

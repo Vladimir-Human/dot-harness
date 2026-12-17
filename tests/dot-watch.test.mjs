@@ -121,21 +121,56 @@ test('clean arrival settles to exit 0, writes zero sidecars, pins --expected-man
   assert.equal(existsSync(fx.verifiedDir), false);
   assert.equal(existsSync(fx.receiptDir), false);
 
-  // Publish mode enforces >=3000ms settle threshold on CLI (strip any inherited DOT_HARNESS_ALLOW_SHORT_SETTLE)!
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.DOT_HARNESS_ALLOW_SHORT_SETTLE;
-  const shortSettleCli = runWatchSync([
-    '--manifest', fx.staged.manifestPath,
-    '--report-dir', fx.reportDir,
-    '--receipt-dir', fx.receiptDir,
-    '--verified-dir', fx.verifiedDir,
-    '--settle-ms', '0',
-    '--json',
-  ], { env: cleanEnv });
-  assert.equal(shortSettleCli.status, 1);
-  const shortErr = JSON.parse(shortSettleCli.stdout);
-  assert.equal(shortErr.exitCode, 1);
-  assert.match(shortErr.error, /settle-ms >= 3000/i);
+  // Publish mode enforces >=3000ms settle threshold on CLI even when DOT_HARNESS_ALLOW_SHORT_SETTLE=1 is set in env!
+  for (const envVal of [undefined, '1']) {
+    const testEnv = { ...process.env };
+    if (envVal === undefined) {
+      delete testEnv.DOT_HARNESS_ALLOW_SHORT_SETTLE;
+    } else {
+      testEnv.DOT_HARNESS_ALLOW_SHORT_SETTLE = envVal;
+    }
+    const shortSettleCli = runWatchSync([
+      '--manifest', fx.staged.manifestPath,
+      '--report-dir', fx.reportDir,
+      '--receipt-dir', fx.receiptDir,
+      '--verified-dir', fx.verifiedDir,
+      '--settle-ms', '0',
+      '--json',
+    ], { env: testEnv });
+    assert.equal(shortSettleCli.status, 1);
+    const shortErr = JSON.parse(shortSettleCli.stdout);
+    assert.equal(shortErr.exitCode, 1);
+    assert.match(shortErr.error, /settle-ms >= 3000/i);
+  }
+
+  // --report-dir overlapping --root fails closed exit 2 (REPORT_DIR_OVERLAPS_ROOT) in all directions.
+  const nestedSinkInRepo = path.join(fx.repo, 'nested-sink');
+  mkdirSync(nestedSinkInRepo, { recursive: true });
+  for (const [label, rDir, rtDir] of [
+    ['same-dir', fx.repo, fx.repo],
+    ['sink-inside-root', nestedSinkInRepo, fx.repo],
+    ['root-inside-sink', fx.base, fx.repo],
+  ]) {
+    const overlapRes = await watchDotBurst({
+      manifestPath: fx.staged.manifestPath,
+      reportDir: rDir,
+      rootDir: rtDir,
+      once: true,
+    });
+    assert.equal(overlapRes.exitCode, 2, `${label}: ${JSON.stringify(overlapRes)}`);
+    assert.equal(overlapRes.ok, false, label);
+    assert.equal(overlapRes.reason, 'REPORT_DIR_OVERLAPS_ROOT', label);
+    assert.ok(Array.isArray(overlapRes.hardFailures) && overlapRes.hardFailures.length > 0, label);
+  }
+  rmSync(nestedSinkInRepo, { recursive: true, force: true });
+
+  // CLI --help reflects updated flag descriptions.
+  const watchHelp = runWatchSync(['--help']);
+  assert.equal(watchHelp.status, 0);
+  assert.match(watchHelp.stdout, /exclusive write-once, SHA-256-verified copies/);
+  assert.match(watchHelp.stdout, /defaults to manifest\.contract, fallback audit-findings-v2/);
+  assert.match(watchHelp.stdout, /\(requires --root\)/);
+  assert.match(watchHelp.stdout, /except -h\/--help/);
 
   // Normal settled publish succeeds and writes zero sidecars in --report-dir!
   const res = await watchDotBurst({

@@ -4,11 +4,11 @@
 
 [![CI](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Vladimir-Human/dot-harness)](https://github.com/Vladimir-Human/dot-harness/releases) [![Node 24.15.0+, zero dependencies](https://img.shields.io/badge/Node-%3E%3D24.15.0%20%C2%B7%200%20deps-417e38)](package.json) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A code reviewer cites a line you can't find. Did the file change, or was the line never there?
+**Work with all GPT models (`GPT-6.3 Astra Max / Persistent`, `GPT-6.2`, and the rest of the GPT lineup) in parallel through OpenAI Dots (`chatgpt.com/dots`) without burning your local Codex CLI 5h/weekly quota.**
 
-**`dot-harness` is a local, zero-dependency Node 24 CLI and Agent Skill built for offloading heavy sharded code reviews and audits to OpenAI Dots (`chatgpt.com/dots`) parallel subagents** — while working equally well with any cloud assistant, local model, or human reviewer. As of December 2026, OpenAI Dots runs its parallel subagents (such as `GPT-6.3 Astra` / `GPT-6.2 Astra` in `max`, `sharded`, or `persistent` modes) in a separate cloud workspace pool that does not burn your local Codex CLI 5h/weekly quota — making it an effective "practically unlimited" offload lane under current OpenAI limits (subject to OpenAI's live terms and quotas).
+`dot-harness` is an independent, unofficial local **Node.js >= 24.15.0** CLI (zero npm dependencies) and Agent Skill built as a clean, reliable local pipeline for working with **all GPT models through OpenAI Dots parallel subagents** — while working equally well with any other cloud assistant, local model, or human reviewer. As of December 2026, OpenAI Dots currently runs parallel subagents in a separate cloud workspace pool outside your local Codex CLI 5h/weekly quota, making it a practically unlimited offload lane for heavy multi-file audits, architecture specs, and deep analysis under current OpenAI limits. **You pick the GPT model and tier inside your signed-in Dots UI; Dots' pool, concurrency, and quota rules are OpenAI's live runtime behavior (subject to your plan and live terms).** `dot-harness` strictly stages and verifies local files via manual handoff — it never alters billing or quotas, reads zero browser cookies or `auth.json`, calls zero undocumented private APIs, and never bypasses limits or CAPTCHAs.
 
-Instead of pasting huge diffs into a web chat by hand and hoping line numbers are real, `dot-harness` packs secret-screened, line-numbered slices with pinned `manifest.json` SHA-256 digests (`dot-stage`), tracks multi-slice handoffs in an optional SQLite WAL queue (`dot-queue`), watches your local output directory until every slice settles (`dot-watch`), and checks cited paths, line bounds, and SHA-256 hashes against the staged snapshot while isolating live workspace drift with `--root` (`dot-triage --strict`). A real line can still support a bad argument, so read the cited code before acting.
+Instead of pasting huge diffs into a web chat by hand and guessing whether line numbers are real, `dot-harness` packs secret-screened, line-numbered slices with pinned `manifest.json` SHA-256 digests (`dot-stage`, with prompt modes such as `--mode sharded` or `--mode persistent` kept separate from `--effort low|medium|high|max`), tracks repeat multi-slice handoffs in an optional SQLite WAL queue (`dot-queue`), watches a disjoint local output directory until every slice settles (`dot-watch`), and verifies cited paths, line bounds, and SHA-256 hashes against the staged snapshot (`dot-triage --strict`), checking the live working tree when `--root` is passed and isolating pure workspace drift as exit `3` (`DRIFT_ONLY`) with `--root --separate-drift`. A real line can still support a bad argument, so read the cited code before acting.
 
 <p><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-replay-dark.svg">
@@ -20,13 +20,16 @@ Instead of pasting huge diffs into a web chat by hand and hoping line numbers ar
 
 ## Why use `dot-harness` with OpenAI Dots (`chatgpt.com/dots`)
 
-Running multi-file audits directly in OpenAI Dots by hand breaks down fast: giant prompts exceed the composer cap, secrets slip into copy-pasted diffs, parallel subagents overwrite or truncate output files, and local edits make returned line numbers stale. `dot-harness` turns your signed-in Dots room into a clean, repeatable multi-subagent pipeline:
+Running multi-file tasks directly in OpenAI Dots by hand breaks down fast: giant prompts exceed the composer cap, secrets slip into copy-pasted diffs, parallel subagents overwrite or truncate output files, and local edits make returned line numbers stale. `dot-harness` builds a clean, repeatable local pipeline around your signed-in Dots workflow.
 
-1. **Stage sharded, secret-screened slices + a compact prompt** (`<= 4,096` bytes so nothing clips in the Dots composer, pinned by `manifestSha256`):
+Prerequisites for the walkthrough below: **Node.js >= 24.15.0**, **Git**, and the global bins on `PATH` (without a global install, replace `dot-stage`, `dot-watch`, and `dot-triage` with `node bin/dot-harness.mjs stage`, `watch`, and `triage`).
+
+1. **Create an empty disjoint sink and stage secret-screened slices + a compact prompt.** `--compact-prompt` enforces a local `<= 4,096` UTF-8 byte ceiling (exiting `1` if exceeded) to keep prompts compact for web chat composers (a local CLI guard, not an OpenAI UI guarantee). `dot-stage` prints `manifestSha256` for pinning in step 3:
 
 ```sh
+mkdir ../dot-sink
+
 dot-stage \
-  --root ./my-repo \
   --diff ./my-repo \
   --mode sharded --slices 4 \
   --delivery local-disk --local-out ../dot-sink \
@@ -35,14 +38,29 @@ dot-stage \
   --task "Audit error handling, concurrency, and security boundaries"
 ```
 
-2. **Paste `../dot-stage/prompt-sharded.md` into your OpenAI Dots chat** (point Dots at the local staged pack/manifest paths on your machine or attach the staged packs) and let Dots fan out parallel subagents across slices `1..4` (or run `--mode persistent` with `--exit-criterion` for deep single-thread work).
-3. **Wait and verify mechanically on disk** — `dot-watch` waits for every expected slice (`>= 3,000 ms` SHA-256 quiescence + `<!-- END_OF_REPORT -->`), then `dot-triage --strict --separate-drift` proves every cited `file:line` and SHA-256 against `manifest.json` (`exit 0` valid, `exit 2` hallucinated/tampered, `exit 3` local disk drift):
+`--diff` scans the entire Git working tree from `--base` (default `HEAD`; use `--files ... --root ./my-repo` or `--git-tree <oid> --paths ...` for narrower scope), and `--slices 4` requests **up to 4 disjoint logical slices** (actual slice count, pack files, and expected outputs are recorded in `../dot-stage/manifest.json`).
+
+2. **Paste `../dot-stage/prompt-sharded.md` into your OpenAI Dots chat**, choose your GPT model/tier in the Dots UI, and let Dots fan out parallel subagents across the slices listed in `manifest.json`. `--delivery local-disk` requires a Dots/host session with read access to `../dot-stage` and write access to the pre-created `../dot-sink`; for attachment-only web chat with no local disk writes, stage with `--delivery cloud-chat`, attach the packs and `manifest.json`, and save replies locally. For deep single-thread work, `--mode persistent --exit-criterion "..."` embeds a prompt stop condition (not a host-side watchdog).
+
+3. **Wait with manifest pinning and verify mechanically on disk.** `dot-watch` verifies `--expected-manifest-sha256`, waits for every expected slice (`>= 3,000 ms` SHA-256 quiescence + `<!-- END_OF_REPORT -->`, default `720 s` soft timeout returning exit `4`), and publishes write-once copies into `--verified-dir`. Continue only after terminal exit `0` (`BATCH_VALID`), then run strict triage on the published copies (`exit 0` valid, `exit 2` hallucinated/tampered, `exit 3` local disk drift):
 
 ```sh
-dot-watch --manifest ../dot-stage/manifest.json --report-dir ../dot-sink --root ./my-repo --separate-drift
+dot-watch \
+  --manifest ../dot-stage/manifest.json \
+  --expected-manifest-sha256 <manifestSha256> \
+  --report-dir ../dot-sink \
+  --verified-dir ../dot-verified \
+  --root ./my-repo \
+  --separate-drift
+
+dot-triage \
+  --report-dir ../dot-verified \
+  --manifest ../dot-stage/manifest.json \
+  --root ./my-repo \
+  --strict --separate-drift
 ```
 
-The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed **and untracked** files plus a synthetic unified diff patch — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift.
+The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed tracked files, non-ignored untracked files, and a synthetic unified diff patch when eligible tracked diffs exist — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift.
 
 ## Offline quickstart
 
@@ -194,7 +212,7 @@ Global installation places executables on `PATH`, not `examples/offline-roundtri
 2. **Trusted control plane:** Holds `queue.sqlite` (SQLite WAL), `policy.json`, `staged/`, `verified-copies/`, and `receipts/`. Pass `--control-dir <dir>` to choose an explicit directory outside the repo and sink, or let `dot-queue init` create `<base>/<repo-slug>-<hash8>` under the OS base directory: `%LOCALAPPDATA%\dot-harness` on Windows, `$XDG_STATE_HOME/dot-harness` (or `~/Library/Application Support/dot-harness`) on macOS, and `$XDG_STATE_HOME/dot-harness` (or `~/.local/state/dot-harness`) on Linux.
 3. **Untrusted output sink (`--local-out` / `--report-dir`):** Receives flat `*.md` reports only. `dot-watch` never writes temp files or sidecars into the sink.
 
-Shared path validation (`lib/paths.mjs`) refuses symlinks, junctions, UNC paths, and control characters across all zones (permitting macOS depth-1 system symlinks `/var`, `/tmp`, and `/etc` while still blocking user symlinks below depth 1). In addition, `dot-queue` blocks OneDrive-synced folders on Windows (where cloud sync can corrupt SQLite WAL — avoid Dropbox, iCloud, and Google Drive sync folders too) and protected dot-directories (`.git`, `.ssh`, `.codex`, `.claude`, `.agents`) on `--control-dir`, while `dot-stage` blocks root, home, OS, and protected dot-directories on `--local-out`.
+Shared path validation (`lib/paths.mjs`) refuses symlinks, junctions, UNC paths, and control characters on control directories (`--control-dir`, `--receipt-dir`, `--verified-dir`), staging output (`--out`), sinks (`--local-out`, `--report-dir`), `--root`, and `--needle-file` (permitting macOS depth-1 system symlinks `/var`, `/tmp`, and `/etc` while still blocking user symlinks below depth 1). For source inputs, `--git-tree` refuses symlink and submodule objects outright, while live `--files` and `--diff` walks refuse escaping or unresolvable symlinks while allowing contained in-root aliases. In addition, `dot-queue` blocks OneDrive-synced folders on Windows (where cloud sync can corrupt SQLite WAL — avoid Dropbox, iCloud, and Google Drive sync folders too) and protected dot-directories (`.git`, `.ssh`, `.codex`, `.claude`, `.agents`) on `--control-dir`, while `dot-stage` blocks root, home, OS, and protected dot-directories on `--local-out`.
 
 ## Core commands and exit codes
 
@@ -206,10 +224,10 @@ The unified `dot-harness` binary (`./bin/dot-harness.mjs`) dispatches `stage`, `
 |---|---|---|
 | `dot-harness stage` | `dot-stage` | Stages `--files`, `--diff <repo>`, or `--git-tree <oid>` into numbered packs, `manifest.json`, and `prompt-<mode>.md` (`--compact-prompt` keeps prompts `<= 4,096` UTF-8 bytes) inside an empty or fresh `--out`. Screens inputs for common secrets (failing closed exit `2` by default; opt-in `--redact` scrubs content matches without overriding built-in blocked filenames). Optional `--deny-glob` and `--needle-file` guard private test pools with zero echo; when `--needle-file` is passed, emits a manifest-bound `witness-receipt.json`. |
 | `dot-harness queue` | `dot-queue` | Optional single-writer local SQLite WAL queue (`init`, `enqueue`, `pop-burst`, `stage`, `permit`, `receipt`, `ack`, `status`, `pause`, `resume`, `cancel`, `gc --dry-run`). Enforces manifest-bound witness receipts on protected repair jobs and records `SEND_INTENT` before manual handoff. |
-| `dot-harness watch` | `dot-watch` | Optional read-only sink watcher (`fs.watch` + 5 s fallback scan). Opens handles with `O_NOFOLLOW` on POSIX plus `nlink === 1` and pre/post `(dev, ino, size)` checks, enforces `>= 3,000 ms` SHA-256 quiescence in publish mode, and writes exclusive verified copies from memory into `--verified-dir`. On a change detected between settlement and final batch verification, revokes any verified copy written by that attempt and exits `2`. |
-| `dot-harness triage` | `dot-triage` | Verifies report framing (`audit-findings-v2`, `design-md`, `heal-v2`), literal trailing `<!-- END_OF_REPORT -->`, `file:line` citations and SHA-256 anchors against `manifest.json`, separates `deliveryOk` from `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`), and isolates live workspace drift via `--separate-drift` when `--root` is supplied. |
+| `dot-harness watch` | `dot-watch` | Optional read-only sink watcher (`fs.watch` + 5 s fallback scan). Opens handles with `O_NOFOLLOW` on POSIX plus `nlink === 1` and pre/post `(dev, ino, size)` checks, enforces `>= 3,000 ms` SHA-256 quiescence in publish mode, and writes exclusive verified copies from memory into `--verified-dir`. On a change detected between settlement and final batch verification, attempts to revoke any verified copy written by that attempt and exits `2` (never consume copies on non-zero exit or non-empty `revocationErrors`). |
+| `dot-harness triage` | `dot-triage` | Verifies report framing (`audit-findings-v2` strict manifest anchors, `design-md` manifest anchors when present, `heal-v2` envelope-only), literal trailing `<!-- END_OF_REPORT -->`, `file:line` citations and SHA-256 anchors against `manifest.json`, separates `deliveryOk` from `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`), and isolates live workspace drift via `--separate-drift` when `--root` is supplied. |
 
-`dot-triage` checks line bounds and the full-file SHA-256 against the staged manifest (note that `files[].lines` uses `split('\n').length`, so a file ending with LF includes a terminal empty coordinate that downstream annotation tools should skip). It intentionally enforces fail-closed line + SHA-256 matching rather than fuzzy `tree-sitter` re-anchoring: exit `3` (`DRIFT_ONLY`) refuses to silently slide an old finding onto modified logic where the bug may have moved or disappeared.
+`dot-triage` checks line bounds and the full-file SHA-256 against the staged manifest (note that `files[].lines` is `0` for empty 0-byte files and uses `split('\n').length` for non-empty files, so a non-empty file ending with LF includes a terminal empty coordinate that downstream annotation tools should skip). It intentionally enforces fail-closed line + SHA-256 matching rather than fuzzy `tree-sitter` re-anchoring: exit `3` (`DRIFT_ONLY`) refuses to silently slide an old finding onto modified logic where the bug may have moved or disappeared.
 
 Only the first committed `SEALED -> SEND_INTENT` transition returns `sendAllowed: true` (exit **0**). Replaying an older `permit` request ID while delivery is unconfirmed exits **5** with `sendAllowed: false` (`AMBIGUOUS_REPLAY_RECONCILE_REQUIRED` in `SEND_INTENT`, or `UNKNOWN_DELIVERY_NO_AUTO_RETRY` once recorded via `dot-queue receipt --event unknown_delivery`) and holds capacity until you inspect the original handoff and reconcile it explicitly.
 
@@ -217,7 +235,7 @@ Only the first committed `SEALED -> SEND_INTENT` transition returns `sendAllowed
 |---|---|---|
 | `0` | Requested operation succeeded (non-strict `dot-triage` without hard failures also exits `0`, even when `taskDisposition` is `UNSAT_OR_CONFLICT` or `NOT_EVALUATED`). | Inspect publication status, citation coverage (`citationCheck`), and `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`) separately before acting. |
 | `1` | Usage error, missing path, I/O error, or opt-in `--clip` clipboard failure. | Fix arguments or permissions. On `--clip` failure, staged files remain written at the printed paths. |
-| `2` | Hard policy, security, hygiene, contract, tamper, or mutation-revocation failure — or any `--strict` / `--separate-drift` failure (including `UNSAT_OR_CONFLICT`). | Reject the input or output; check diagnostics without copying sensitive values. |
+| `2` | Hard policy, security, hygiene, contract, tamper, or mutation-revocation failure — or any non-drift `--strict` / `--separate-drift` failure (including `UNSAT_OR_CONFLICT`). | Reject the input or output; check diagnostics without copying sensitive values. |
 | `3` | Pure workspace drift only (`DRIFT_ONLY`, requires `--separate-drift` + `--root`). | Citations matched the original snapshot; compare against the modified working tree or re-stage. |
 | `4` | Partial arrival, missing slices under `--once`, or watcher soft deadline (`--timeout-sec`). | Wait for remaining outputs or investigate the incomplete batch; do not acknowledge it as complete. |
 | `5` | `UNKNOWN_DELIVERY` or unconfirmed `SEND_INTENT` permit replay in `dot-queue` (`sendAllowed: false`). | Inspect the original handoff and sink; record a receipt and never auto-resend. |
