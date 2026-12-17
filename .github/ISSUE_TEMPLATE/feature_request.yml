@@ -1,0 +1,51 @@
+name: Feature Request
+description: Propose a new CLI workflow option, triage check, or skill packaging improvement for dot-harness.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - dot-stage
+        - dot-queue
+        - dot-watch
+        - dot-triage
+        - Unified CLI / Packaging
+        - Agent Skill / Host Manifests
+        - Documentation / Examples
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow gap
+      description: Describe the concrete local review, staging, queueing, or verification problem you want to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flags, exit code behavior, or manifest schema changes you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Zero-dependency, portability, and trust-boundary notes
+      description: Can this be implemented using Node 24 built-ins only, across Linux/Windows/macOS, without reading browser cookies, auth files, or private APIs?
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Note any workarounds or alternative designs you already evaluated.
+    validations:
+      required: false

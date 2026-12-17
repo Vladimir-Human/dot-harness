@@ -1,0 +1,20 @@
+# dot-harness maintains zero npm runtime or dev dependencies, so only
+# GitHub Actions workflows are tracked here. Actions stay pinned to full
+# 40-character commit SHAs.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

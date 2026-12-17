@@ -1,0 +1,24 @@
+{
+  "$schema": "https://cursor.com/schemas/cursor-plugin/plugin.json",
+  "name": "dot-harness",
+  "displayName": "dot-harness",
+  "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Vladimir-Human"
+  },
+  "homepage": "https://github.com/Vladimir-Human/dot-harness",
+  "repository": "https://github.com/Vladimir-Human/dot-harness",
+  "license": "MIT",
+  "skills": "./skills/",
+  "keywords": [
+    "agent-skills",
+    "code-audit",
+    "nodejs",
+    "sqlite",
+    "zero-dependencies",
+    "secret-scanning",
+    "fail-closed"
+  ],
+  "category": "developer-tools"
+}

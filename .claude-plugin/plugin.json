@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "dot-harness",
+  "displayName": "dot-harness",
+  "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Vladimir-Human",
+    "url": "https://github.com/Vladimir-Human"
+  },
+  "homepage": "https://github.com/Vladimir-Human/dot-harness",
+  "repository": "https://github.com/Vladimir-Human/dot-harness",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "code-audit",
+    "nodejs",
+    "sqlite",
+    "zero-dependencies",
+    "secret-scanning",
+    "fail-closed"
+  ],
+  "documentationUrl": "https://github.com/Vladimir-Human/dot-harness#readme",
+  "supportUrl": "https://github.com/Vladimir-Human/dot-harness/issues",
+  "skills": "./skills/"
+}

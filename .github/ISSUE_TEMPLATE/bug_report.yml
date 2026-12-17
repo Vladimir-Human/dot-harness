@@ -1,0 +1,94 @@
+name: Bug Report
+description: Report a reproducible defect in dot-harness CLI commands, path checks, or skill manifests.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you found a security vulnerability (secret/witness leakage, symlink/hardlink/TOCTOU containment bypass, SQLite queue corruption, or citation verification bypass), please **do not** open a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/Vladimir-Human/dot-harness/security/advisories/new) instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - dot-stage (Pack Staging and Secret Scanning)
+        - dot-queue (SQLite WAL Queue)
+        - dot-watch (Arrival Watcher and Verified Copy)
+        - dot-triage (Citation and Drift Verification)
+        - dot-harness (Unified CLI / Skill Installer)
+        - Shared Libraries (lib/paths.mjs, lib/findings.mjs, lib/node-version.mjs)
+        - Agent Skill / Plugin Manifests
+        - Documentation / Examples
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: dot-harness version
+      description: Output of `dot-harness --version` or the exact git commit SHA.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version` (requires Node.js >= 24.15.0).
+      placeholder: "v24.15.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - Windows
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal offline CLI commands and synthetic fixture that reproduce the bug (for Documentation / Examples, cite the file path and section instead). Never include real credentials.
+      placeholder: |
+        1. Create a fresh temp directory: `TMP_DIR="$(mktemp -d)"`
+        2. Run `dot-harness stage --root "$TMP_DIR/fixture" --files "$TMP_DIR/fixture/src/a.js" --out "$TMP_DIR/pack" --task "..."`
+        3. Run `dot-harness triage --report ... --manifest "$TMP_DIR/pack/manifest.json" --root "$TMP_DIR/fixture" --strict`
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: Include the expected and actual exit codes and summary output (for Documentation / Examples, describe the current vs. expected wording or example).
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized output or JSON diagnostics
+      description: Paste sanitized stderr/stdout with all credentials and personal paths removed.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: This is not a security vulnerability (security issues belong in Private Vulnerability Reporting).
+          required: true
+        - label: I scrubbed all secrets, tokens, and personal file paths from the pasted output.
+          required: true

@@ -1,0 +1,62 @@
+{
+  "name": "@vladimir-human/dot-harness",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification. Unofficial independent open-source project; not affiliated with OpenAI or Graphviz.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Vladimir-Human",
+    "url": "https://github.com/Vladimir-Human"
+  },
+  "homepage": "https://github.com/Vladimir-Human/dot-harness#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vladimir-Human/dot-harness.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Vladimir-Human/dot-harness/issues"
+  },
+  "keywords": [
+    "agent-skills",
+    "skill-md",
+    "code-audit",
+    "nodejs",
+    "sqlite",
+    "zero-dependencies",
+    "cli",
+    "security",
+    "secret-scanning",
+    "fail-closed"
+  ],
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "bin": {
+    "dot-harness": "./bin/dot-harness.mjs",
+    "dot-stage": "./scripts/stage-dot-pack.mjs",
+    "dot-queue": "./scripts/dot-queue.mjs",
+    "dot-watch": "./scripts/dot-watch.mjs",
+    "dot-triage": "./scripts/triage-dot-output.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "README.ru.md",
+    "CHANGELOG.md",
+    "ROADMAP.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "bin/",
+    "lib/",
+    "scripts/",
+    "skills/",
+    "examples/",
+    "docs/"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "demo": "node examples/offline-roundtrip/run-demo.mjs"
+  },
+  "dependencies": {}
+}

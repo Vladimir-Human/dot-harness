@@ -1,0 +1,270 @@
+# dot-harness
+
+**English** · [Русский](README.ru.md) · [Protocol](docs/protocol.md) · [Agent Skill](skills/dot-harness/SKILL.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md)
+
+[![CI](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Vladimir-Human/dot-harness)](https://github.com/Vladimir-Human/dot-harness/releases) [![Node 24.15.0+, zero dependencies](https://img.shields.io/badge/Node-%3E%3D24.15.0%20%C2%B7%200%20deps-417e38)](package.json) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+A code reviewer cites a line you can't find. Did the file change, or was the line never there?
+
+For anchored reviews (`audit-findings-v2`), `dot-harness` checks cited paths, line bounds, and SHA-256 digests against the manifest you staged, and checks live workspace drift separately when `--root` is passed. Run it on reports from a colleague, a local model, or a hosted assistant; a real line can still support a bad argument, so read the cited code before acting.
+
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-replay-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-replay-light.svg">
+  <img src="docs/assets/hero-replay-light.svg" width="680" alt="Terminal replay of dot-harness: secret and witness scan clears with zero hits, dot-stage pins a git-tree HEAD snapshot and manifestSha256, dot-watch verifies nlink==1 and 3-second SHA-256 settlement, dot-triage --strict verifies END_OF_REPORT and file:line SHA anchors, and the pipeline finishes BATCH_VALID with exit 0.">
+</picture></p>
+
+*Independent offline CLI; not affiliated with OpenAI or Graphviz. Originally built for manual file handoffs to isolated web/cloud assistants, it works with any human reviewer, local model, or hosted assistant — no cookies, `auth.json`, or undocumented private APIs (full trademark notice below).*
+
+The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed **and untracked** files plus a synthetic unified diff patch — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift. Some review contracts check less by design: `design-md` validates envelope only when no manifest anchors appear, line bounds only when a citation omits its SHA-256 digest, or both when line and SHA are present; `heal-v2` validates only envelope structure (not repair correctness); valid empty `{"findings": []}` audits pass `--strict`; and `dot-harness` never judges reviewer intent or claim truth.
+
+## Offline quickstart
+
+Requires **Node.js >= 24.15.0** (Linux, macOS, or Windows). No account, API key, global install, or npm registry access is needed.
+
+Start from a cloned checkout (`cd dot-harness`) or unpack a checksum-verified [v0.1.0 release](https://github.com/Vladimir-Human/dot-harness/releases/tag/v0.1.0) tarball into an empty temporary directory after checking `SHA256SUMS.txt`:
+
+```sh
+tar -xf ./vladimir-human-dot-harness-0.1.0.tgz
+cd package
+node bin/dot-harness.mjs --version
+```
+
+Try the interactive 15-second citation quiz first — predict `0` (anchored), `3` (snapshot valid, live file changed), and `2` (bad anchor on an edited file) against the real CLI, or omit `--ask` for a non-interactive replay:
+
+```sh
+node examples/catch.mjs --ask
+# Non-interactive replay (zero TTY required):
+node examples/catch.mjs
+```
+
+You can also run the bundled 5-step smoke demo (`stage` -> `watch --once` -> clean `triage` -> drift -> tampered) in an isolated temp directory without modifying package files:
+
+```sh
+npm run demo
+```
+
+To step through clean verification, drift isolation, and tampered citation rejection manually, copy `examples/offline-roundtrip/` into a fresh, non-existent folder and invoke the local `node bin/dot-harness.mjs` dispatcher. Before copying, make sure `./demo-roundtrip` and `./demo-pack` do not already exist (re-running `cp -R` over an existing folder nests `offline-roundtrip/` inside it; use new names or remove only the folders created in this session).
+
+POSIX (Linux / macOS):
+
+```sh
+cp -R examples/offline-roundtrip ./demo-roundtrip
+
+node bin/dot-harness.mjs stage \
+  --root ./demo-roundtrip \
+  --files ./demo-roundtrip/src/a.js ./demo-roundtrip/src/b.js \
+  --out ./demo-pack \
+  --task "Audit error handling"
+
+node bin/dot-harness.mjs triage \
+  --report ./demo-roundtrip/canned-report.md \
+  --manifest ./demo-pack/manifest.json \
+  --root ./demo-roundtrip \
+  --strict
+echo "clean exit: $?"
+```
+
+Windows (PowerShell):
+
+```powershell
+Copy-Item -Recurse examples/offline-roundtrip .\demo-roundtrip
+
+node bin/dot-harness.mjs stage `
+  --root .\demo-roundtrip `
+  --files .\demo-roundtrip\src\a.js .\demo-roundtrip\src\b.js `
+  --out .\demo-pack `
+  --task "Audit error handling"
+
+node bin/dot-harness.mjs triage `
+  --report .\demo-roundtrip\canned-report.md `
+  --manifest .\demo-pack\manifest.json `
+  --root .\demo-roundtrip `
+  --strict
+Write-Output "clean exit: $LASTEXITCODE"
+```
+
+The clean triage exits **0**: every `file:line` range and SHA-256 anchor matches `./demo-pack/manifest.json`, and `taskDisposition` is `RESOLVED`.
+
+Next, append a line to `./demo-roundtrip/src/a.js` without re-staging and check the exit code immediately after each command.
+
+POSIX (Linux / macOS):
+
+```sh
+node -e "require('node:fs').appendFileSync('demo-roundtrip/src/a.js','// edited\n')"
+
+node bin/dot-harness.mjs triage \
+  --report ./demo-roundtrip/canned-report.md \
+  --manifest ./demo-pack/manifest.json \
+  --root ./demo-roundtrip \
+  --strict --separate-drift
+echo "drift exit: $?"
+# Expect 3 (DRIFT_ONLY): snapshot anchors matched, only live disk bytes changed.
+
+node bin/dot-harness.mjs triage \
+  --report ./demo-roundtrip/canned-tampered.md \
+  --manifest ./demo-pack/manifest.json \
+  --root ./demo-roundtrip \
+  --strict
+echo "tamper exit: $?"
+# Expect 2: out-of-range line and wrong SHA-256 rejected hard.
+```
+
+Windows (PowerShell):
+
+```powershell
+node -e "require('node:fs').appendFileSync('demo-roundtrip/src/a.js','// edited\n')"
+
+node bin/dot-harness.mjs triage `
+  --report .\demo-roundtrip\canned-report.md `
+  --manifest .\demo-pack\manifest.json `
+  --root .\demo-roundtrip `
+  --strict --separate-drift
+Write-Output "drift exit: $LASTEXITCODE"
+# Expect 3 (DRIFT_ONLY): snapshot anchors matched, only live disk bytes changed.
+
+node bin/dot-harness.mjs triage `
+  --report .\demo-roundtrip\canned-tampered.md `
+  --manifest .\demo-pack\manifest.json `
+  --root .\demo-roundtrip `
+  --strict
+Write-Output "tamper exit: $LASTEXITCODE"
+# Expect 2: out-of-range line and wrong SHA-256 rejected hard.
+```
+
+Remove the `./demo-roundtrip` and `./demo-pack` directories created in this session when finished.
+
+### Optional global install
+
+To place `dot-harness`, `dot-stage`, `dot-queue`, `dot-watch`, and `dot-triage` on your `PATH`, choose either the checksum-verified release tarball (to verify the packed archive bytes against `SHA256SUMS.txt`) or a GitHub source install (requires network access; installing from a Git tag or even a full 40-hex commit SHA pins the Git source revision, not the separately built npm tarball bytes):
+
+```sh
+# Offline from the directory holding the verified .tgz
+# (if you are still inside package/, use ../vladimir-human-dot-harness-0.1.0.tgz):
+npm install -g --offline --ignore-scripts --no-audit --no-fund \
+  ./vladimir-human-dot-harness-0.1.0.tgz
+
+# Or tag-based source install from GitHub (requires network access):
+npm install -g github:Vladimir-Human/dot-harness#v0.1.0
+
+dot-harness --version
+```
+
+*(In PowerShell, join the wrapped `npm install -g` line onto one line or replace `\` with `` ` ``.)*
+
+Global installation places executables on `PATH`, not `examples/offline-roundtrip/` in your current directory. To run the manual commands above after a global install, replace `node bin/dot-harness.mjs` with `dot-harness`, copy `examples/offline-roundtrip/` from a cloned checkout or unpacked tarball into a fresh working folder (such as `./demo-roundtrip`), and point `--root`, `--files`, and both `--report` paths at that copy.
+
+## Architecture and 3-zone directory split
+
+<p><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img src="docs/assets/architecture-light.svg" width="860" alt="Three disjoint directories in dot-harness: Read-Only Git Repo streams blobs to dot-stage, Trusted Control Plane runs dot-queue SQLite WAL and stores staged, verified-copies, and receipts separate from Untrusted Output Sink, and dot-watch plus dot-triage verify arrivals.">
+</picture></p>
+
+`dot-harness` keeps three directories strictly disjoint so untrusted output cannot overlap repository files or control state:
+
+1. **Read-only source repository:** Read via `--files`, `--diff <repo>`, or immutable `--git-tree <oid> --git-repo <dir>`.
+2. **Trusted control plane:** Holds `queue.sqlite` (SQLite WAL), `policy.json`, `staged/`, `verified-copies/`, and `receipts/`. Pass `--control-dir <dir>` to choose an explicit directory outside the repo and sink, or let `dot-queue init` create `<base>/<repo-slug>-<hash8>` under the OS base directory: `%LOCALAPPDATA%\dot-harness` on Windows, `$XDG_STATE_HOME/dot-harness` (or `~/Library/Application Support/dot-harness`) on macOS, and `$XDG_STATE_HOME/dot-harness` (or `~/.local/state/dot-harness`) on Linux.
+3. **Untrusted output sink (`--local-out` / `--report-dir`):** Receives flat `*.md` reports only. `dot-watch` never writes temp files or sidecars into the sink.
+
+Shared path validation (`lib/paths.mjs`) refuses symlinks, junctions, UNC paths, and control characters across all zones (permitting macOS depth-1 system symlinks `/var`, `/tmp`, and `/etc` while still blocking user symlinks below depth 1). In addition, `dot-queue` blocks OneDrive-synced folders on Windows (where cloud sync can corrupt SQLite WAL — avoid Dropbox, iCloud, and Google Drive sync folders too) and protected dot-directories (`.git`, `.ssh`, `.codex`, `.claude`, `.agents`) on `--control-dir`, while `dot-stage` blocks root, home, OS, and protected dot-directories on `--local-out`.
+
+## Core commands and exit codes
+
+**`dot-stage` and `dot-triage` work 100% standalone** — you never have to initialize `dot-queue` or run `dot-watch` for single-shot manual reviews. `dot-queue` and `dot-watch` are optional plumbing for multi-slice (1–4) parallel reviews, repeat handoff tracking, or local file-drop pipelines.
+
+The unified `dot-harness` binary (`./bin/dot-harness.mjs`) dispatches `stage`, `queue`, `watch`, `triage`, and `install-skill`. The first four commands also ship as shorthand bins (`dot-stage`, `dot-queue`, `dot-watch`, `dot-triage`) so Graphviz's `dot` binary stays untouched.
+
+| Command | Shorthand | What it does |
+|---|---|---|
+| `dot-harness stage` | `dot-stage` | Stages `--files`, `--diff <repo>`, or `--git-tree <oid>` into numbered packs, `manifest.json`, and `prompt-<mode>.md` (`--compact-prompt` keeps prompts `<= 4,096` UTF-8 bytes) inside an empty or fresh `--out`. Screens inputs for common secrets (failing closed exit `2` by default; opt-in `--redact` scrubs content matches without overriding built-in blocked filenames). Optional `--deny-glob` and `--needle-file` guard private test pools with zero echo; when `--needle-file` is passed, emits a manifest-bound `witness-receipt.json`. |
+| `dot-harness queue` | `dot-queue` | Optional single-writer local SQLite WAL queue (`init`, `enqueue`, `pop-burst`, `stage`, `permit`, `receipt`, `ack`, `status`, `pause`, `resume`, `cancel`, `gc --dry-run`). Enforces manifest-bound witness receipts on protected repair jobs and records `SEND_INTENT` before manual handoff. |
+| `dot-harness watch` | `dot-watch` | Optional read-only sink watcher (`fs.watch` + 5 s fallback scan). Opens handles with `O_NOFOLLOW` on POSIX plus `nlink === 1` and pre/post `(dev, ino, size)` checks, enforces `>= 3,000 ms` SHA-256 quiescence in publish mode, and writes exclusive verified copies from memory into `--verified-dir`. On a change detected between settlement and final batch verification, revokes any verified copy written by that attempt and exits `2`. |
+| `dot-harness triage` | `dot-triage` | Verifies report framing (`audit-findings-v2`, `design-md`, `heal-v2`), literal trailing `<!-- END_OF_REPORT -->`, `file:line` citations and SHA-256 anchors against `manifest.json`, separates `deliveryOk` from `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`), and isolates live workspace drift via `--separate-drift` when `--root` is supplied. |
+
+`dot-triage` checks line bounds and the full-file SHA-256 against the staged manifest (note that `files[].lines` uses `split('\n').length`, so a file ending with LF includes a terminal empty coordinate that downstream annotation tools should skip). It intentionally enforces fail-closed line + SHA-256 matching rather than fuzzy `tree-sitter` re-anchoring: exit `3` (`DRIFT_ONLY`) refuses to silently slide an old finding onto modified logic where the bug may have moved or disappeared.
+
+When a manual handoff's outcome is unconfirmed, record it with `dot-queue receipt --event unknown_delivery` so `dot-queue` transitions the attempt to `UNKNOWN_DELIVERY` (exit **5**). Once recorded, replaying an older `permit` request ID cannot override that state (`sendAllowed: false`, holding capacity until explicitly reconciled); if a replay occurs earlier while still in `SEND_INTENT`, `dot-queue` flags `ambiguousReplay: true` so you stop and confirm whether the first send departed before acting.
+
+| Exit code | Meaning | Next step |
+|---|---|---|
+| `0` | Requested operation succeeded (non-strict `dot-triage` without hard failures also exits `0`, even when `taskDisposition` is `UNSAT_OR_CONFLICT` or `NOT_EVALUATED`). | Inspect publication status, citation coverage (`citationCheck`), and `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`) separately before acting. |
+| `1` | Usage error, missing path, I/O error, or opt-in `--clip` clipboard failure. | Fix arguments or permissions. On `--clip` failure, staged files remain written at the printed paths. |
+| `2` | Hard policy, security, hygiene, contract, tamper, or mutation-revocation failure — or any `--strict` / `--separate-drift` failure (including `UNSAT_OR_CONFLICT`). | Reject the input or output; check diagnostics without copying sensitive values. |
+| `3` | Pure workspace drift only (`DRIFT_ONLY`, requires `--separate-drift` + `--root`). | Citations matched the original snapshot; compare against the modified working tree or re-stage. |
+| `4` | Partial arrival, missing slices under `--once`, or watcher soft deadline (`--timeout-sec`). | Wait for remaining outputs or investigate the incomplete batch; do not acknowledge it as complete. |
+| `5` | `UNKNOWN_DELIVERY` in `dot-queue`. | Inspect the original handoff and sink; never auto-resend. |
+| `6` | Queue hold (`HOLD`) in `dot-queue pop-burst` (paused, empty, backpressure, busy slot, or unmet `requiredWidth`). | Check `dot-queue status` and wait for capacity, backlog drain, or resume. |
+
+## Agent skill and host integration
+
+The repository and npm tarball include a portable [Agent Skill](skills/dot-harness/SKILL.md) under `skills/dot-harness/SKILL.md`.
+
+**Copy-safe offline installer (local CLI):** Copies physical skill files with zero symlinks and writes a `.dot-harness-install.json` ownership marker so `--uninstall` never removes unrelated skill directories. Run `--scope project` from your target repository (never inside the `dot-harness` package itself, which `install-skill` refuses to overlap). `--host` accepts `claude`, `codex`, `cursor`, `agents` (default), or `all`, and `--dest <dir>` installs into any custom directory outside the package:
+
+```sh
+# From your target project directory (with global dot-harness on PATH):
+dot-harness install-skill --host all --scope project --dry-run
+dot-harness install-skill --host all --scope project
+dot-harness install-skill --dest ../custom-skills/dot-harness --dry-run
+
+# Or without a global install (run from inside a cloned checkout or unpacked package/):
+node bin/dot-harness.mjs install-skill --dest ../custom-skills/dot-harness --dry-run
+```
+
+**Network skill installer (requires network access):**
+
+```sh
+npx skills add Vladimir-Human/dot-harness
+```
+
+**Native repository plugin manifests:** Separately from `install-skill --host` and the npm tarball, the GitHub repository root ships native discovery manifests for Claude Code (`.claude-plugin/`), Codex (`.codex-plugin/`), Cursor (`.cursor-plugin/`), and Gemini CLI (`gemini-extension.json`). The skill documents the local workflow for coding agents; it does not grant extra filesystem or network permissions.
+
+## When NOT to use
+
+`dot-harness` adds structure for read-only multi-file reviews, immutable snapshots, and local citation verification. Skip it when a simpler tool fits better:
+
+- **Live workspace coding agents:** If the model is allowed to read files, run tests, and edit your working tree directly, an agentic CLI or IDE agent is faster and simpler.
+- **One short public file:** Copy and paste it directly.
+- **You need a DLP guarantee before any external handoff:** Regex secret screening catches common credential shapes and explicit witness needles, not arbitrary confidential prose or custom passwords.
+- **Hard isolation inside a shared cloud account:** Local scripts cannot govern session history or server-side retention in an external service.
+- **Hands-off automated patching:** `triage` checks framing and snapshot anchors, never whether a suggested fix is correct or safe to merge.
+
+| Alternative | Strength | Choose it instead when |
+|---|---|---|
+| Agentic CLIs / IDE agents (Claude Code, Codex, Cursor, Aider, MCP) | Direct tool access to your live workspace and tests | The model is permitted to browse and edit your repository directly, rather than reviewing a read-only snapshot that excludes private test cases (with manual handoff). |
+| Repomix | Fast single-file repo packing | You only want one bundled text file without secret/witness firewalls, file watching, or citation checks. |
+| Direct copy-paste | Zero setup | You have a quick question about one or two files and do not need snapshot drift tracking. |
+| Official provider APIs | Programmatic dispatch and token billing | You already script reviews through an official SDK and do not use manual file handoffs. |
+
+## Threat model and limitations
+
+- **Clipboard egress (`--clip`):** Clipboard copying is opt-in and off by default. `dot-harness` never clears the clipboard afterward; OS clipboard history, cloud sync, or other desktop applications running as your user can retain or read the prompt. Leave `--clip` off whenever clipboard history crosses a trust boundary.
+- **Heuristic screening limits:** `dot-stage` blocks common secret patterns and credential filenames, and optional `--deny-glob` / `--needle-file` guard known protected files and test vectors, but no regex scanner proves a pack is safe to disclose. Pair `dot-stage` with dedicated pre-stage secret scanners such as `gitleaks` or `trufflehog` on sensitive repositories, and inspect staged files before sharing.
+- **Bounded arrival snapshot check, not remote authorship:** `dot-watch` performs a bounded check over observed snapshots during watching (`O_NOFOLLOW` on POSIX, best-effort pre-open/post-open checks on Windows, `nlink === 1`), enforcing `>= 3,000 ms` SHA-256 quiescence in **publish mode** (`--verified-dir` and/or `--receipt-dir`). `--once` performs a single point-in-time inspection with no stability window and no publication, and receipt-only mode (`--receipt-dir` without `--verified-dir`) writes JSON receipts without copying report files. To obtain a verified snapshot independent of later sink edits, pass `--verified-dir`, require final batch verification to succeed, and consume from `--verified-dir` (re-verifying its recorded SHA-256 digest on deferred reads). Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status. Neither `dot-watch` nor `dot-triage` can cryptographically prove which remote model or account wrote the bytes.
+- **Single-user host boundary:** All commands run as the invoking OS user. Another process running as the same user or root/administrator can alter both the control plane and the sink.
+
+See [docs/protocol.md](docs/protocol.md) for the wire format, contract schemas, and state-machine specification, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+## Platforms, packaging, and documentation
+
+PR and `main` CI (`ci.yml`) runs `node --test` on source without dependency installation, runs the offline demo and citation quiz, installs a freshly packed npm tarball offline, and previews `install-skill --dry-run` on **Linux**, **Windows**, and **macOS** under **Node.js >= 24.15.0**. Release tag builds (`release.yml`) also assemble, checksum-verify, and smoke-test both the release `.tgz` and standalone skill `.zip` across all three OSes and publish build provenance attestations.
+
+`package.json` `"files"` selects `bin/`, `lib/`, `scripts/`, `skills/`, `examples/`, `docs/`, `README.md`, `README.ru.md`, `CHANGELOG.md`, `ROADMAP.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and `LICENSE` for the npm tarball (exact packed membership is verified by `npm pack` in CI). Native host plugin manifests (`.claude-plugin/`, `.codex-plugin/`, `.cursor-plugin/`, `gemini-extension.json`) are repository-only.
+
+- [Review protocol & contract schemas](docs/protocol.md)
+- [Portable Agent Skill](skills/dot-harness/SKILL.md)
+- [Roadmap](ROADMAP.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [MIT License](LICENSE)
+
+## How this was built
+
+AI coding models assisted in drafting the implementation, test cases, and documentation. Trust boundaries, refusal rules, and release scope were designed and reviewed by the maintainer. PR and `main` CI verify source tests, adversarial symlink/tamper/drift fixtures, the offline demo and citation quiz, and an installed npm tarball across Linux, Windows, and macOS; tag releases additionally verify both published archives and emit provenance attestations.
+
+## Notice
+
+> *`dot-harness` is an independent, unofficial open-source project and is not affiliated with, endorsed by, or sponsored by OpenAI or Graphviz. OpenAI, ChatGPT, and Codex are trademarks of OpenAI, L.L.C. It works offline with local files and manual copy/upload — it never reads browser cookies or `auth.json`, never calls undocumented private APIs, and never bypasses CAPTCHAs.*

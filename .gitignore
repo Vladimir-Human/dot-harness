@@ -1,0 +1,18 @@
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Package artifacts & local test outputs
+*.tgz
+*.zip
+node_modules/
+tmp-pack/
+coverage/
+
+# Local SQLite queue state (never commit live state)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.init.lock

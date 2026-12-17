@@ -1,0 +1,412 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate-tag:
+    name: Validate tag and version alignment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Verify tag matches package.json, manifests, CHANGELOG, and release notes
+        id: check
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Tag '$tag' must match SemVer vX.Y.Z"
+          }
+          $ver = $Matches[1]
+          $verifyScript = @'
+          import assert from 'node:assert/strict';
+          import { existsSync, readFileSync } from 'node:fs';
+          const ver = process.argv[1];
+          const tag = process.argv[2];
+          const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          assert.equal(pkg.version, ver, 'package.json version mismatch');
+          for (const f of ['gemini-extension.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json', '.cursor-plugin/plugin.json']) {
+            assert.equal(JSON.parse(readFileSync(f, 'utf8')).version, ver, f + ' version mismatch');
+          }
+          const mkt = JSON.parse(readFileSync('.claude-plugin/marketplace.json', 'utf8'));
+          assert.ok(Array.isArray(mkt.plugins) && mkt.plugins.length === 1, 'marketplace.json plugins invalid');
+          assert.equal(mkt.plugins[0].version, ver, 'marketplace.json version mismatch');
+          assert.ok(existsSync('CHANGELOG.md'), 'CHANGELOG.md missing');
+          const cl = readFileSync('CHANGELOG.md', 'utf8');
+          const headingRe = new RegExp('^##\\s+\\[' + esc + '\\](?:\\s+-\\s+\\d{4}-\\d{2}-\\d{2})?\\s*$', 'm');
+          assert.match(cl, headingRe, 'CHANGELOG.md missing anchored release heading for ' + ver);
+          const notesPath = 'docs/releases/RELEASE_NOTES_' + tag + '.md';
+          assert.ok(existsSync(notesPath), 'Missing hand-written release notes: ' + notesPath);
+          const notesText = readFileSync(notesPath, 'utf8').trim();
+          assert.ok(notesText.length >= 20, 'Release notes file is empty or too short: ' + notesPath);
+          const firstHeading = notesText.split(/\r?\n/).find((l) => l.startsWith('# ')) || '';
+          assert.equal(firstHeading.trim(), '# dot-harness ' + tag, 'Release notes H1 must equal "# dot-harness ' + tag + '", got: ' + firstHeading);
+          '@
+          node --input-type=module -e $verifyScript $ver $tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+  ci:
+    needs: [validate-tag]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build-artifacts:
+    name: Build deterministic release tarball and skill archive
+    needs: [validate-tag, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tgz_name: ${{ steps.build.outputs.tgz_name }}
+      zip_name: ${{ steps.build.outputs.zip_name }}
+      tgz_sha256: ${{ steps.build.outputs.tgz_sha256 }}
+      zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
+      sums_sha256: ${{ steps.build.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Assemble tarball, skill zip, and SHA256SUMS.txt
+        id: build
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          OUT_DIR="${RUNNER_TEMP}/release-dist"
+          SKILL_STAGE="${RUNNER_TEMP}/skill-stage"
+          mkdir -p "${OUT_DIR}" "${SKILL_STAGE}/dot-harness/bin" "${SKILL_STAGE}/dot-harness/lib" "${SKILL_STAGE}/dot-harness/scripts"
+
+          PACK_JSON="$(npm pack --ignore-scripts --pack-destination "${OUT_DIR}" --json)"
+          TGZ_FILE="$(node --input-type=module -e '
+            import assert from "node:assert/strict";
+            const info = JSON.parse(process.argv[1])[0];
+            const packed = info.files.map((f) => f.path);
+            const allowedExact = new Set([
+              "package.json", "LICENSE", "SECURITY.md", "README.md", "README.ru.md",
+              "CHANGELOG.md", "ROADMAP.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md",
+              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/node-version.mjs", "lib/paths.mjs",
+              "scripts/dot-queue.mjs", "scripts/dot-watch.mjs", "scripts/install-skill.mjs",
+              "scripts/stage-dot-pack.mjs", "scripts/triage-dot-output.mjs",
+              "skills/dot-harness/SKILL.md", "examples/catch.mjs",
+              "examples/offline-roundtrip/canned-report.md", "examples/offline-roundtrip/canned-tampered.md",
+              "examples/offline-roundtrip/run-demo.mjs", "examples/offline-roundtrip/src/a.js", "examples/offline-roundtrip/src/b.js",
+            ]);
+            const required = [
+              "package.json", "LICENSE", "SECURITY.md", "README.md", "CHANGELOG.md",
+              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/node-version.mjs", "lib/paths.mjs",
+              "scripts/dot-queue.mjs", "scripts/dot-watch.mjs", "scripts/install-skill.mjs",
+              "scripts/stage-dot-pack.mjs", "scripts/triage-dot-output.mjs",
+              "skills/dot-harness/SKILL.md", "examples/catch.mjs",
+              "examples/offline-roundtrip/canned-report.md", "examples/offline-roundtrip/canned-tampered.md",
+              "examples/offline-roundtrip/run-demo.mjs", "examples/offline-roundtrip/src/a.js", "examples/offline-roundtrip/src/b.js",
+            ];
+            for (const p of packed) {
+              assert.ok(allowedExact.has(p) || /^docs\/.+\.(md|svg|png)$/.test(p), "Unexpected file in release tarball: " + p);
+            }
+            const packedSet = new Set(packed);
+            for (const req of required) {
+              assert.ok(packedSet.has(req), "Required file missing from release tarball: " + req);
+            }
+            console.log(info.filename);
+          ' "${PACK_JSON}")"
+
+          # Stage standalone skill ZIP from an explicit reviewed inventory (with ZIP-scoped package.json omitting repo-only scripts).
+          cp skills/dot-harness/SKILL.md "${SKILL_STAGE}/dot-harness/SKILL.md"
+          cp bin/dot-harness.mjs "${SKILL_STAGE}/dot-harness/bin/dot-harness.mjs"
+          cp lib/findings.mjs lib/node-version.mjs lib/paths.mjs "${SKILL_STAGE}/dot-harness/lib/"
+          cp scripts/dot-queue.mjs scripts/dot-watch.mjs scripts/install-skill.mjs scripts/stage-dot-pack.mjs scripts/triage-dot-output.mjs "${SKILL_STAGE}/dot-harness/scripts/"
+          cp LICENSE "${SKILL_STAGE}/dot-harness/LICENSE"
+          if [ -f docs/protocol.md ]; then
+            mkdir -p "${SKILL_STAGE}/dot-harness/docs"
+            cp docs/protocol.md "${SKILL_STAGE}/dot-harness/docs/protocol.md"
+          fi
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const zipPkg = {
+              name: pkg.name,
+              version: pkg.version,
+              description: pkg.description,
+              type: pkg.type,
+              license: pkg.license,
+              author: pkg.author,
+              homepage: pkg.homepage,
+              repository: pkg.repository,
+              engines: pkg.engines,
+              bin: pkg.bin,
+              dependencies: {},
+            };
+            writeFileSync(process.argv[1], JSON.stringify(zipPkg, null, 2) + "\n", "utf8");
+          ' "${SKILL_STAGE}/dot-harness/package.json"
+
+          ZIP_FILE="dot-harness-skill-${TAG}.zip"
+          COMMIT_EPOCH="$(git log -1 --format=%ct)"
+          find "${SKILL_STAGE}/dot-harness" -exec touch -h -d "@${COMMIT_EPOCH}" {} +
+          (cd "${SKILL_STAGE}" && LC_ALL=C find dot-harness -type f -print | LC_ALL=C sort | zip -X -@ "${OUT_DIR}/${ZIP_FILE}" >/dev/null)
+
+          # Verify finalized ZIP entries match exact expected file inventory before hashing.
+          ZIP_LIST="$(unzip -Z1 "${OUT_DIR}/${ZIP_FILE}")"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { existsSync } from "node:fs";
+            const entries = process.argv[1].split(/\r?\n/).filter(Boolean).sort();
+            const expected = [
+              "dot-harness/LICENSE",
+              "dot-harness/SKILL.md",
+              "dot-harness/bin/dot-harness.mjs",
+              "dot-harness/lib/findings.mjs",
+              "dot-harness/lib/node-version.mjs",
+              "dot-harness/lib/paths.mjs",
+              "dot-harness/package.json",
+              "dot-harness/scripts/dot-queue.mjs",
+              "dot-harness/scripts/dot-watch.mjs",
+              "dot-harness/scripts/install-skill.mjs",
+              "dot-harness/scripts/stage-dot-pack.mjs",
+              "dot-harness/scripts/triage-dot-output.mjs",
+            ];
+            if (existsSync("docs/protocol.md")) expected.push("dot-harness/docs/protocol.md");
+            expected.sort();
+            assert.deepEqual(entries, expected, "Unexpected skill ZIP inventory: " + JSON.stringify(entries));
+          ' "${ZIP_LIST}"
+
+          (cd "${OUT_DIR}" && sha256sum "${TGZ_FILE}" "${ZIP_FILE}" > SHA256SUMS.txt)
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+          TGZ_SHA="$(awk -v f="${TGZ_FILE}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          ZIP_SHA="$(awk -v f="${ZIP_FILE}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          SUMS_SHA="$(sha256sum "${OUT_DIR}/SHA256SUMS.txt" | awk '{ print $1 }')"
+          echo "tgz_name=${TGZ_FILE}" >> "${GITHUB_OUTPUT}"
+          echo "zip_name=${ZIP_FILE}" >> "${GITHUB_OUTPUT}"
+          echo "tgz_sha256=${TGZ_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "zip_sha256=${ZIP_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "sums_sha256=${SUMS_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dot-harness-release-artifacts
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+
+  smoke-test-tarball:
+    name: Smoke-test release tarball (${{ matrix.os }})
+    needs: [validate-tag, build-artifacts]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dot-harness-release-artifacts
+          path: ${{ runner.temp }}/dist
+
+      - name: Verify checksums and smoke-test tarball + skill ZIP offline
+        shell: pwsh
+        env:
+          TGZ_NAME: ${{ needs.build-artifacts.outputs.tgz_name }}
+          ZIP_NAME: ${{ needs.build-artifacts.outputs.zip_name }}
+          TGZ_SHA256: ${{ needs.build-artifacts.outputs.tgz_sha256 }}
+          ZIP_SHA256: ${{ needs.build-artifacts.outputs.zip_sha256 }}
+        run: |
+          $distDir = Join-Path $env:RUNNER_TEMP 'dist'
+          $tgzName = $env:TGZ_NAME
+          $zipName = $env:ZIP_NAME
+          $pinnedMap = @{ $tgzName = $env:TGZ_SHA256.ToLowerInvariant(); $zipName = $env:ZIP_SHA256.ToLowerInvariant() }
+          $sumLines = Get-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt')
+
+          foreach ($artifactName in @($tgzName, $zipName)) {
+            $artifactPath = Join-Path $distDir $artifactName
+            $sumPattern = '^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($artifactName) + '$'
+            $sumLine = $sumLines | Where-Object { $_ -match $sumPattern } | Select-Object -First 1
+            if (-not $sumLine) {
+              throw "Missing SHA256SUMS.txt entry for ${artifactName}"
+            }
+            $expectedHash = ($sumLine -split '\s+')[0].ToLowerInvariant()
+            $actualHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expectedHash -ne $actualHash -or $actualHash -ne $pinnedMap[$artifactName]) {
+              throw "Checksum mismatch for ${artifactName}: expected $expectedHash / $($pinnedMap[$artifactName]) got $actualHash"
+            }
+          }
+
+          $tgzPath = Join-Path $distDir $tgzName
+          $zipPath = Join-Path $distDir $zipName
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'tarball-smoke'
+          $zipExtract = Join-Path $env:RUNNER_TEMP 'zip-smoke'
+          $zipDest = Join-Path $env:RUNNER_TEMP 'zip-skill-install'
+          New-Item -ItemType Directory -Path $smokeRoot, $zipExtract -Force | Out-Null
+          '{"name":"release-smoke","private":true}' | Set-Content -LiteralPath (Join-Path $smokeRoot 'package.json') -Encoding UTF8
+          Push-Location $smokeRoot
+          try {
+            npm install --offline --ignore-scripts --no-audit --no-fund $tgzPath
+            if ($LASTEXITCODE -ne 0) { throw "Offline install failed" }
+
+            $binDir = Join-Path $smokeRoot 'node_modules' '.bin'
+            $ext = if ($IsWindows) { '.cmd' } else { '' }
+            foreach ($b in @('dot-harness', 'dot-stage', 'dot-queue', 'dot-watch', 'dot-triage')) {
+              $shim = Join-Path $binDir ($b + $ext)
+              if (-not (Test-Path -LiteralPath $shim)) { throw "Missing installed release .bin shim: $shim" }
+              & $shim --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Release .bin/$b --help failed" }
+            }
+
+            $pkgDir = Join-Path $smokeRoot 'node_modules' '@vladimir-human' 'dot-harness'
+            node (Join-Path $pkgDir 'examples' 'offline-roundtrip' 'run-demo.mjs')
+            if ($LASTEXITCODE -ne 0) { throw "Offline demo failed on installed release tarball" }
+            node (Join-Path $pkgDir 'examples' 'catch.mjs')
+            if ($LASTEXITCODE -ne 0) { throw "Offline quiz replay failed on installed release tarball" }
+
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $zipExtract -Force
+            $zipCli = Join-Path $zipExtract 'dot-harness' 'bin' 'dot-harness.mjs'
+            node $zipCli --version | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Skill ZIP CLI --version failed" }
+            node $zipCli install-skill --dest $zipDest --dry-run --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Skill ZIP install-skill --dry-run failed" }
+            node $zipCli install-skill --dest $zipDest --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Skill ZIP install-skill apply failed" }
+            node $zipCli install-skill --dest $zipDest --uninstall --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Skill ZIP install-skill --uninstall failed" }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $smokeRoot, $zipExtract, $zipDest -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+  attest:
+    name: Attest release artifact provenance
+    needs: [validate-tag, build-artifacts, smoke-test-tarball]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dot-harness-release-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Re-verify pinned release artifact digests before attestation
+        shell: bash
+        env:
+          TGZ_NAME: ${{ needs.build-artifacts.outputs.tgz_name }}
+          ZIP_NAME: ${{ needs.build-artifacts.outputs.zip_name }}
+          TGZ_SHA256: ${{ needs.build-artifacts.outputs.tgz_sha256 }}
+          ZIP_SHA256: ${{ needs.build-artifacts.outputs.zip_sha256 }}
+          SUMS_SHA256: ${{ needs.build-artifacts.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-dist"
+          printf '%s  %s\n%s  %s\n%s  SHA256SUMS.txt\n' \
+            "${TGZ_SHA256}" "${TGZ_NAME}" \
+            "${ZIP_SHA256}" "${ZIP_NAME}" \
+            "${SUMS_SHA256}" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-dist/${{ needs.build-artifacts.outputs.tgz_name }}
+            ${{ runner.temp }}/release-dist/${{ needs.build-artifacts.outputs.zip_name }}
+            ${{ runner.temp }}/release-dist/SHA256SUMS.txt
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate-tag, build-artifacts, smoke-test-tarball, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dot-harness-release-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Re-verify pinned release artifact digests before publish
+        shell: bash
+        env:
+          TGZ_NAME: ${{ needs.build-artifacts.outputs.tgz_name }}
+          ZIP_NAME: ${{ needs.build-artifacts.outputs.zip_name }}
+          TGZ_SHA256: ${{ needs.build-artifacts.outputs.tgz_sha256 }}
+          ZIP_SHA256: ${{ needs.build-artifacts.outputs.zip_sha256 }}
+          SUMS_SHA256: ${{ needs.build-artifacts.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-dist"
+          printf '%s  %s\n%s  %s\n%s  SHA256SUMS.txt\n' \
+            "${TGZ_SHA256}" "${TGZ_NAME}" \
+            "${ZIP_SHA256}" "${ZIP_NAME}" \
+            "${SUMS_SHA256}" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.validate-tag.outputs.tag }}
+          name: dot-harness ${{ needs.validate-tag.outputs.tag }}
+          body_path: docs/releases/RELEASE_NOTES_${{ needs.validate-tag.outputs.tag }}.md
+          draft: true
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/release-dist/${{ needs.build-artifacts.outputs.tgz_name }}
+            ${{ runner.temp }}/release-dist/${{ needs.build-artifacts.outputs.zip_name }}
+            ${{ runner.temp }}/release-dist/SHA256SUMS.txt

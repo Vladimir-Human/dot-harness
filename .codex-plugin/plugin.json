@@ -1,0 +1,37 @@
+{
+  "name": "dot-harness",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification.",
+  "author": {
+    "name": "Vladimir-Human",
+    "url": "https://github.com/Vladimir-Human"
+  },
+  "homepage": "https://github.com/Vladimir-Human/dot-harness",
+  "repository": "https://github.com/Vladimir-Human/dot-harness",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "code-audit",
+    "nodejs",
+    "sqlite",
+    "zero-dependencies",
+    "secret-scanning",
+    "fail-closed"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "dot-harness",
+    "shortDescription": "Secret-scrubbed code-pack staging, WAL queue, and citation verification",
+    "longDescription": "Stages secret-scrubbed, line-numbered, SHA-256-anchored code packs (dot-stage), tracks handoffs in a local single-writer SQLite WAL ledger (dot-queue), watches local arrival sinks without sidecars (dot-watch), and verifies report framing, citations, and workspace drift (dot-triage). Unofficial independent open-source project; not affiliated with OpenAI or Graphviz.",
+    "developerName": "Vladimir-Human",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/Vladimir-Human/dot-harness",
+    "defaultPrompt": [
+      "Stage a secret-scrubbed code pack for read-only review and verify the returned citations"
+    ]
+  }
+}
