@@ -608,20 +608,50 @@ test('non-destructive --clip handling, self-contained symlink invocation, oversi
   assert.equal(tildeRes.ok, true);
   assert.equal(tildeRes.results[0].targetDir, path.join((realpathSync.native || realpathSync)(fakeHome), 'custom-dot-skill'));
 
-  // Unmanaged extra file (notes.md) OR modified managed file inside an installed skill dir MUST block BOTH --uninstall and --force!
+  // Unmanaged extra file (notes.md) OR modified managed file inside an installed skill dir MUST block BOTH --uninstall and --force AND preserve exact user bytes!
   const notesPath = path.join(destDir, 'notes.md');
-  writeFileSync(notesPath, 'user local notes\n', 'utf8');
+  const notesBuf = Buffer.from('user local notes — must survive refusal\n', 'utf8');
+  writeFileSync(notesPath, notesBuf);
   assert.throws(() => installSkill({ dest: destDir, uninstall: true }), /unmanaged.*notes\.md/i);
+  assert.equal(Buffer.compare(readFileSync(notesPath), notesBuf), 0, 'Rejected --uninstall must preserve exact unmanaged file bytes');
   assert.throws(() => installSkill({ dest: destDir, force: true }), /unmanaged.*notes\.md/i);
-  assert.equal(existsSync(notesPath), true);
+  assert.equal(Buffer.compare(readFileSync(notesPath), notesBuf), 0, 'Rejected --force must preserve exact unmanaged file bytes');
   rmSync(notesPath, { force: true });
 
   const skillMdPath = path.join(destDir, 'SKILL.md');
-  const origSkillMd = readFileSync(skillMdPath, 'utf8');
-  writeFileSync(skillMdPath, `${origSkillMd}\n# local tweak\n`, 'utf8');
+  const origSkillBuf = readFileSync(skillMdPath);
+  const editedSkillBuf = Buffer.concat([origSkillBuf, Buffer.from('\n# local tweak — must survive refusal\n', 'utf8')]);
+  writeFileSync(skillMdPath, editedSkillBuf);
   assert.throws(() => installSkill({ dest: destDir, uninstall: true }), /modified managed file.*SKILL\.md/i);
+  assert.equal(Buffer.compare(readFileSync(skillMdPath), editedSkillBuf), 0, 'Rejected --uninstall must preserve exact modified SKILL.md bytes');
   assert.throws(() => installSkill({ dest: destDir, force: true }), /modified managed file.*SKILL\.md/i);
-  writeFileSync(skillMdPath, origSkillMd, 'utf8');
+  assert.equal(Buffer.compare(readFileSync(skillMdPath), editedSkillBuf), 0, 'Rejected --force must preserve exact modified SKILL.md bytes');
+  writeFileSync(skillMdPath, origSkillBuf);
+
+  // Concurrent local edit saved AFTER preflight (during staging / before move) MUST abort and restore exact user bytes on BOTH --force and --uninstall!
+  const concurrentNotePath = path.join(destDir, 'mid-stage-note.md');
+  const concurrentBuf = Buffer.from('saved while staging ran\n', 'utf8');
+  assert.throws(
+    () => installSkill({
+      dest: destDir,
+      force: true,
+      onBeforeMove: () => { writeFileSync(concurrentNotePath, concurrentBuf); },
+    }),
+    /changed during staging|unmanaged.*mid-stage-note\.md/i,
+  );
+  assert.equal(Buffer.compare(readFileSync(concurrentNotePath), concurrentBuf), 0, 'Concurrent local edit must survive aborted --force upgrade');
+  rmSync(concurrentNotePath, { force: true });
+
+  assert.throws(
+    () => installSkill({
+      dest: destDir,
+      uninstall: true,
+      onBeforeMove: () => { writeFileSync(concurrentNotePath, concurrentBuf); },
+    }),
+    /changed after preflight|unmanaged.*mid-stage-note\.md/i,
+  );
+  assert.equal(Buffer.compare(readFileSync(concurrentNotePath), concurrentBuf), 0, 'Concurrent local edit must survive aborted --uninstall');
+  rmSync(concurrentNotePath, { force: true });
 
   // Directory named SKILL.md in a crafted package root MUST be refused (not treated as a regular file)!
   const badPkgRoot = path.join(scratchRoot, 'bad-pkg-skill-dir');
@@ -638,7 +668,7 @@ test('non-destructive --clip handling, self-contained symlink invocation, oversi
   // Unified bin --version & install-skill --dry-run CLI smoke
   const verCli = spawnSync(process.execPath, [HARNESS_BIN, '--version'], { encoding: 'utf8', windowsHide: true });
   assert.equal(verCli.status, 0);
-  assert.match(verCli.stdout, /dot-harness 0\.1\.0/);
+  assert.match(verCli.stdout, /dot-harness 0\.1\.1/);
   const dryCli = spawnSync(
     process.execPath,
     [HARNESS_BIN, 'install-skill', '--dest', path.join(scratchRoot, 'cli-dry-dest'), '--dry-run', '--json'],

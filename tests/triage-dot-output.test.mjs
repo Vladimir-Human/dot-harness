@@ -350,6 +350,17 @@ test('validates design-md manifest anchors vs envelope-only, inherits manifest.c
   const dMeta = designDriftStaged.manifest.files[0];
   const designCitePath = path.join(base, 'design-drift-report.md');
   writeFileSync(designCitePath, `checked: ${dMeta.rel}\nnot checked: none\nSee \`${dMeta.rel}:1\`.\n${END_OF_REPORT_MARKER}\n`, 'utf8');
+  const designCleanCli = runTriage([
+    '--report', designCitePath,
+    '--manifest', designDriftStaged.manifestPath,
+    '--root', designDriftRepo,
+    '--strict',
+    '--separate-drift',
+    '--json',
+  ]);
+  assert.equal(designCleanCli.status, 0, designCleanCli.stdout);
+  assert.equal(JSON.parse(designCleanCli.stdout).ok, true);
+
   writeFileSync(path.join(designDriftRepo, 'src', 'a.mjs'), 'export const a = 99;\nexport const b = 2;\n', 'utf8');
   const designDriftCli = runTriage([
     '--report', designCitePath,
@@ -359,6 +370,11 @@ test('validates design-md manifest anchors vs envelope-only, inherits manifest.c
     '--separate-drift',
     '--json',
   ]);
+  assert.equal(designDriftCli.status, 3, designDriftCli.stdout);
+  const designDriftJson = JSON.parse(designDriftCli.stdout);
+  assert.equal(designDriftJson.driftOnly, true);
+  assert.equal(designDriftJson.ok, false);
+
   // 14. Strict audit-findings-v2 schema rejects missing required fields or non-numeric confidence (while findings: [] remains valid)!
   const emptyFindingsReport = `checked: ${aMeta.rel}\nnot checked: none\n\`\`\`json\n{"findings":[]}\n\`\`\`\n${END_OF_REPORT_MARKER}\n`;
   assert.equal(
@@ -391,6 +407,78 @@ test('validates design-md manifest anchors vs envelope-only, inherits manifest.c
     assert.equal(r.validFindingsCount, 0, `Expected validFindingsCount=0 for ${tc.label}`);
     assert.ok(r.contractErrors.some((e) => e.reason === 'invalid-finding-schema'), `Missing invalid-finding-schema for ${tc.label}`);
   }
+
+  // 15. Single-output batch AND single-file triage reject empty execution_meta.slices_completed: [] when no UNSAT/SPEC_CONFLICT block exists!
+  const oneSliceAuditManifest = { ...stagedDesign.manifest, contract: 'audit-findings-v2' };
+  const emptySlicesBody = [
+    `checked: ${aMeta.rel}`,
+    'not checked: none',
+    '```json',
+    JSON.stringify({ findings: [], execution_meta: { slices_completed: [] } }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const singleEmptySlices = triageDotOutput({ reportText: emptySlicesBody, manifest: oneSliceAuditManifest });
+  assert.equal(singleEmptySlices.ok, false);
+  assert.equal(singleEmptySlices.taskDisposition, 'NOT_EVALUATED');
+  assert.ok(singleEmptySlices.contractErrors.some((e) => e.reason === 'slice-coverage-mismatch'));
+
+  const sinkOneEmpty = path.join(base, 'sink-one-empty-slices');
+  mkdirSync(sinkOneEmpty, { recursive: true });
+  writeFileSync(path.join(sinkOneEmpty, 'slice-1.md'), emptySlicesBody, 'utf8');
+  const batchEmptySlices = triageDotReportDir({ reportDir: sinkOneEmpty, manifest: oneSliceAuditManifest });
+  assert.equal(batchEmptySlices.ok, false);
+  assert.equal(batchEmptySlices.taskDisposition, 'NOT_EVALUATED');
+  assert.ok(batchEmptySlices.hardFailures.some((h) => h.reason === 'slice-coverage-mismatch'));
+
+  // With explicit UNSAT block, slices_completed: [] is allowed as UNSAT_OR_CONFLICT (not slice-coverage-mismatch, and never RESOLVED).
+  const emptySlicesUnsatBody = [
+    `checked: ${aMeta.rel}`,
+    'not checked: none',
+    '```UNSAT',
+    'Blocked before completion',
+    '```',
+    '```json',
+    JSON.stringify({ findings: [], execution_meta: { slices_completed: [] } }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const unsatEmptySlices = triageDotOutput({ reportText: emptySlicesUnsatBody, manifest: oneSliceAuditManifest });
+  assert.equal(unsatEmptySlices.ok, false);
+  assert.equal(unsatEmptySlices.taskDisposition, 'UNSAT_OR_CONFLICT');
+  assert.equal(unsatEmptySlices.contractErrors.some((e) => e.reason === 'slice-coverage-mismatch'), false);
+
+  // 16. Valid draft findings fence followed by broken final findings fence (or two competing fences) fails closed instead of silently picking the draft!
+  const draftPlusBrokenFinal = [
+    `checked: ${aMeta.rel}`,
+    'not checked: none',
+    '```json',
+    JSON.stringify({ findings: [fullFinding] }),
+    '```',
+    '```json',
+    '{"findings": [{"priority": "P1", broken_final}',
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const draftBrokenRes = triageDotOutput({ reportText: draftPlusBrokenFinal, manifest: oneSliceAuditManifest });
+  assert.equal(draftBrokenRes.ok, false);
+  assert.equal(draftBrokenRes.hasHardFailures, true);
+  assert.ok(draftBrokenRes.contractErrors.some((e) => e.reason === 'malformed-findings-json'));
+
+  const twoCompetingFences = [
+    `checked: ${aMeta.rel}`,
+    'not checked: none',
+    '```json',
+    JSON.stringify({ findings: [] }),
+    '```',
+    '```json',
+    JSON.stringify({ findings: [fullFinding] }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const competingRes = triageDotOutput({ reportText: twoCompetingFences, manifest: oneSliceAuditManifest });
+  assert.equal(competingRes.ok, false);
+  assert.ok(competingRes.contractErrors.some((e) => e.reason === 'malformed-findings-json'));
 });
 
 test('examples/catch.mjs replays deterministically from unrelated CWD with redirected stdin and never mutates fixtures', () => {

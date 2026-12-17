@@ -4,6 +4,17 @@ All notable changes to `@vladimir-human/dot-harness` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-17
+
+### Fixed
+
+- **Queue prompt-overflow rollback (`dot-queue`):** Removed the nonexistent `updated_at` column from the `jobs` compensation update on post-pack compact-prompt overflow, verified affected row counts, and surfaced recovery errors so failed single-job (`BLOCKED`/`FAILED`) and multi-job (`CANCELLED`/`QUEUED`) reservations release the lane cleanly instead of stranding unrelated jobs.
+- **Explicit execution mode and Unicode output preservation (`dot-queue`):** Prevented implicit-mode seeds from silently coalescing with and downgrading explicit `ultra` jobs regardless of arrival order, and normalized output filename deduplication keys with Unicode NFC + lowercase matching `dot-stage`.
+- **Fail-closed `SEND_INTENT` permit replay (`dot-queue`):** Replaying an already-committed `SEND_INTENT` permit while delivery is unconfirmed now exits `5` with `sendAllowed: false` (`AMBIGUOUS_REPLAY_RECONCILE_REQUIRED`), ensuring only the first committed `SEALED -> SEND_INTENT` transition ever returns `sendAllowed: true`.
+- **Single-output completion and findings fence strictness (`dot-triage`):** Validated declared `execution_meta.slices_completed` on 1-output batches and single-file triage (rejecting empty `[]` without an explicit `UNSAT`/`SPEC_CONFLICT` block) and flagged malformed or competing top-level JSON findings fences instead of falling back to an earlier draft fence.
+- **TOCTOU-safe skill upgrades and uninstalls (`install-skill`):** Retained preflight marker and file inventories per target and verified the displaced directory after moving it aside (restoring on concurrent local edits instead of deleting modified user files).
+- **Documentation and release-instruction polish:** Tightened `README.md` and `README.ru.md` introductions and quiz hooks, distinguished convenience tag lookups from verified 40-hex commit-SHA source pins in `README.md`, and separated `--once` from `--receipt-dir`-only watching in `README.ru.md`.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

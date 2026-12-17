@@ -361,7 +361,80 @@ function removeDirWithRetry(dirPath, maxAttempts = 3) {
   return { removed: false, error: lastErr };
 }
 
-function installTargetTransactional(targetDir, existed, payload) {
+function verifyDisplacedDirMatchesPreflight(dirPath, { preflightMarker, preflightMarkerSha, preflightEmpty }) {
+  if (preflightEmpty) {
+    const entries = readdirSync(dirPath);
+    if (entries.length > 0) {
+      return { ok: false, detail: `concurrently populated directory (${entries.slice(0, 5).join(', ')})` };
+    }
+    return { ok: true };
+  }
+  const markerCheck = readValidInstallMarker(dirPath);
+  if (!markerCheck.ok) {
+    return { ok: false, detail: `ownership marker changed during operation (${markerCheck.detail})` };
+  }
+  const actualMarkerSha = sha256File(path.join(dirPath, INSTALL_MARKER_FILENAME));
+  if (preflightMarkerSha && actualMarkerSha !== preflightMarkerSha) {
+    return { ok: false, detail: `${INSTALL_MARKER_FILENAME} changed after preflight` };
+  }
+  const cleanCheck = verifyManagedTargetClean(dirPath, preflightMarker || markerCheck.marker);
+  if (!cleanCheck.ok) {
+    return { ok: false, detail: cleanCheck.detail };
+  }
+  return { ok: true };
+}
+
+function uninstallTargetTransactional(item, { onBeforeMove = null } = {}) {
+  const { targetDir } = item;
+  const parentDir = path.dirname(targetDir);
+  const suffix = `${process.pid}-${randomBytes(6).toString('hex')}`;
+  const backupDir = path.join(parentDir, `.dot-harness-uninst-${suffix}`);
+  if (typeof onBeforeMove === 'function') onBeforeMove(targetDir);
+  renameSync(targetDir, backupDir);
+  let restored = false;
+  try {
+    const displacedCheck = verifyDisplacedDirMatchesPreflight(backupDir, item);
+    if (!displacedCheck.ok) {
+      throw new Error(`Refused uninstall of "${targetDir}": directory changed after preflight (${displacedCheck.detail})`);
+    }
+  } catch (err) {
+    let rollbackErr = null;
+    if (!existsSync(targetDir) && existsSync(backupDir)) {
+      try {
+        renameSync(backupDir, targetDir);
+        restored = true;
+      } catch (rbErr) {
+        rollbackErr = rbErr;
+      }
+    }
+    if (rollbackErr) {
+      const combined = new Error(
+        `${err?.message || String(err)}; rollback of "${backupDir}" to "${targetDir}" failed (${rollbackErr?.message || String(rollbackErr)}); restore manually from "${backupDir}"`,
+      );
+      combined.cause = err;
+      throw combined;
+    }
+    if (!restored && existsSync(backupDir)) {
+      const combined = new Error(
+        `${err?.message || String(err)}; displaced copy retained at "${backupDir}" because "${targetDir}" already exists`,
+      );
+      combined.cause = err;
+      throw combined;
+    }
+    throw err;
+  }
+  const cleanup = removeDirWithRetry(backupDir, 3);
+  if (!cleanup.removed) {
+    return {
+      cleanupWarning: `Uninstalled "${targetDir}", but temporary directory "${backupDir}" could not be removed (${cleanup.error?.message || 'unknown error'}); delete it manually`,
+      retainedBackupDir: backupDir,
+    };
+  }
+  return { cleanupWarning: null, retainedBackupDir: null };
+}
+
+function installTargetTransactional(item, payload, { onBeforeMove = null } = {}) {
+  const { targetDir, existed } = item;
   const parentDir = path.dirname(targetDir);
   mkdirSync(parentDir, { recursive: true });
   const suffix = `${process.pid}-${randomBytes(6).toString('hex')}`;
@@ -371,9 +444,14 @@ function installTargetTransactional(targetDir, existed, payload) {
   let swappedStageIntoTarget = false;
   try {
     stagePayloadToTemp(stageDir, payload);
+    if (typeof onBeforeMove === 'function') onBeforeMove(targetDir);
     if (existed) {
       renameSync(targetDir, backupDir);
       movedExistingToBackup = true;
+      const displacedCheck = verifyDisplacedDirMatchesPreflight(backupDir, item);
+      if (!displacedCheck.ok) {
+        throw new Error(`Refused --force overwrite of "${targetDir}": directory changed during staging (${displacedCheck.detail})`);
+      }
     }
     renameSync(stageDir, targetDir);
     swappedStageIntoTarget = true;
@@ -419,6 +497,7 @@ export function installSkill({
   cwd = process.cwd(),
   homedir = os.homedir(),
   pkgRoot = PKG_ROOT,
+  onBeforeMove = null,
 } = {}) {
   const hostNorm = String(host || 'agents').toLowerCase();
   if (!dest && !VALID_HOSTS.includes(hostNorm)) {
@@ -478,6 +557,8 @@ export function installSkill({
     }
 
     if (uninstall) {
+      let preflightMarker = null;
+      let preflightMarkerSha = null;
       if (existed) {
         const markerCheck = readValidInstallMarker(targetDir);
         if (!markerCheck.ok) {
@@ -487,17 +568,24 @@ export function installSkill({
         if (!cleanCheck.ok) {
           throw new Error(`Refused uninstall of "${targetDir}": ${cleanCheck.detail}`);
         }
+        preflightMarker = markerCheck.marker;
+        preflightMarkerSha = sha256File(path.join(targetDir, INSTALL_MARKER_FILENAME));
       }
-      plan.push({ host: t.host, targetDir, existed });
+      plan.push({ host: t.host, targetDir, existed, preflightMarker, preflightMarkerSha, preflightEmpty: false });
       continue;
     }
 
+    let preflightMarker = null;
+    let preflightMarkerSha = null;
+    let preflightEmpty = false;
     if (existed) {
       if (!force) {
         throw new Error(`Target already exists: ${targetDir} (re-run with --force to overwrite)`);
       }
       const existingEntries = readdirSync(targetDir);
-      if (existingEntries.length > 0) {
+      if (existingEntries.length === 0) {
+        preflightEmpty = true;
+      } else {
         const markerCheck = readValidInstallMarker(targetDir);
         if (!markerCheck.ok) {
           throw new Error(`Refused --force overwrite of non-empty foreign directory "${targetDir}" (${markerCheck.detail})`);
@@ -506,9 +594,11 @@ export function installSkill({
         if (!cleanCheck.ok) {
           throw new Error(`Refused --force overwrite of "${targetDir}": ${cleanCheck.detail}`);
         }
+        preflightMarker = markerCheck.marker;
+        preflightMarkerSha = sha256File(path.join(targetDir, INSTALL_MARKER_FILENAME));
       }
     }
-    plan.push({ host: t.host, targetDir, existed });
+    plan.push({ host: t.host, targetDir, existed, preflightMarker, preflightMarkerSha, preflightEmpty });
   }
 
   const results = [];
@@ -518,21 +608,23 @@ export function installSkill({
         results.push({ host: item.host, targetDir: item.targetDir, action: 'absent', dryRun });
         continue;
       }
+      let uninstMeta = { cleanupWarning: null, retainedBackupDir: null };
       if (!dryRun) {
-        rmSync(item.targetDir, { recursive: true, force: true });
+        uninstMeta = uninstallTargetTransactional(item, { onBeforeMove });
       }
       results.push({
         host: item.host,
         targetDir: item.targetDir,
         action: dryRun ? 'would-uninstall' : 'uninstalled',
         dryRun,
+        ...(uninstMeta.cleanupWarning ? { cleanupWarning: uninstMeta.cleanupWarning, retainedBackupDir: uninstMeta.retainedBackupDir } : {}),
       });
       continue;
     }
 
     let swapMeta = { cleanupWarning: null, retainedBackupDir: null };
     if (!dryRun) {
-      swapMeta = installTargetTransactional(item.targetDir, item.existed, payload);
+      swapMeta = installTargetTransactional(item, payload, { onBeforeMove });
     }
     results.push({
       host: item.host,

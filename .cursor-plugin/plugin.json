@@ -3,7 +3,7 @@
   "name": "dot-harness",
   "displayName": "dot-harness",
   "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Vladimir-Human"
   },

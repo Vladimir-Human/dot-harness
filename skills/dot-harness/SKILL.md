@@ -24,7 +24,7 @@ For a one-off manual review: run `dot-stage` (`--files`, `--diff`, or `--git-tre
    - For protected repair jobs (`heal-v2`), run a preliminary `dot-stage --needle-file <path>` to obtain the pre-enqueue `witnessFirewallReceipt` (never share needle files), then run `dot-queue enqueue --queue <dir> --job <file.json> --request-id <key>`. Default screening blocks secrets and built-in blocked filenames (exit `2`); `--redact` and `--clip` remain opt-in.
    - Run `dot-queue pop-burst --queue <dir>` to get `attemptId` and `rev`, then `dot-queue stage --queue <dir> --attempt <id> --rev <n>`. `dot-queue stage` re-stages the authoritative attempt manifest and fresh witness receipt — **pin that sealed `manifestSha256`** (not any preliminary `dot-stage` hash) for `permit`, handoff, `dot-watch`, and `dot-triage`.
 2. **Permit and hand off (`dot-queue`):**
-   - Run `dot-queue permit --queue <dir> --attempt <id> --rev <n> --request-id <key>`. Perform the manual handoff **only** when `permit` exits `0` **and** returns `sendAllowed === true` (if `ambiguousReplay === true`, check whether an earlier send already left first). On exit `5` (`UNKNOWN_DELIVERY`) or `sendAllowed: false`, stop and reconcile without re-sending.
+   - Run `dot-queue permit --queue <dir> --attempt <id> --rev <n> --request-id <key>`. Perform the manual handoff **only** when `permit` exits `0` **and** returns `sendAllowed === true` (only the first committed `SEALED -> SEND_INTENT` transition grants `sendAllowed: true`). On exit `5` (`AMBIGUOUS_REPLAY_RECONCILE_REQUIRED` or `UNKNOWN_DELIVERY_NO_AUTO_RETRY`) or `sendAllowed: false`, stop and reconcile without re-sending.
    - Record the handoff via `dot-queue receipt --queue <dir> --attempt <id> --event accepted|unknown_delivery|blocked --rev <n> --request-id <key>`, then branch: `accepted` -> step 3; `blocked` -> stop (attached jobs are marked `FAILED`); `unknown_delivery` (exit `5`) -> inspect the original handoff without re-sending and continue only after explicit reconciliation.
 3. **Watch and verify (`dot-watch` + `dot-triage`):**
    - Run `dot-watch` with the sealed `--manifest`, `--expected-manifest-sha256`, read-only `--report-dir <sink>`, and mutually disjoint `--verified-dir` and `--receipt-dir` (POSIX `O_NOFOLLOW`; `nlink === 1`; `>= 3000 ms` SHA-256 quiescence in publish mode). On a change detected between settlement and final batch verification, `dot-watch` revokes any verified copy written by that attempt and exits `2`.
@@ -41,7 +41,7 @@ For a one-off manual review: run `dot-stage` (`--files`, `--diff`, or `--git-tre
 - `2`: Hard security, witness, symlink/hardlink, contract, tamper, or mutation-revocation failure — or any `--strict` / `--separate-drift` failure (including `UNSAT_OR_CONFLICT`). Reject.
 - `3`: Pure workspace drift only (`DRIFT_ONLY` with `--separate-drift` + `--root`). Compare against live files or re-stage.
 - `4`: Partial/missing slices (`--once`) or watcher soft timeout (`--timeout-sec`). Do not treat as complete.
-- `5`: `UNKNOWN_DELIVERY` (`dot-queue`). Reconcile original handoff; never auto-resend.
+- `5`: `UNKNOWN_DELIVERY` or ambiguous `SEND_INTENT` permit replay (`dot-queue`, `sendAllowed: false`). Reconcile original handoff; never auto-resend.
 - `6`: Queue `HOLD` (`dot-queue pop-burst` paused, empty, backpressure, busy slot, or `requiredWidth` unmet). Inspect `dot-queue status`.
 
-Full specification: https://github.com/Vladimir-Human/dot-harness/blob/v0.1.0/docs/protocol.md
+Full specification: https://github.com/Vladimir-Human/dot-harness/blob/v0.1.1/docs/protocol.md

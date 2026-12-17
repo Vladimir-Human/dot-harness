@@ -50,18 +50,31 @@ function isExplicitSingleContextMode(jobPayload) {
   return Boolean(jobPayload?.modeExplicit && SINGLE_CONTEXT_MODES.has(String(jobPayload.mode || '').trim().toLowerCase()));
 }
 
+function normalizeOutputKey(name) {
+  return String(name || '').normalize('NFC').toLowerCase();
+}
+
+function resolveBurstMode(jobPayloads) {
+  if (!Array.isArray(jobPayloads) || jobPayloads.length === 0) return 'deep';
+  if (jobPayloads.length === 1) return String(jobPayloads[0]?.mode || 'deep').trim().toLowerCase();
+  const explicitModes = new Set(
+    jobPayloads
+      .filter((j) => j?.modeExplicit && typeof j.mode === 'string')
+      .map((j) => j.mode.trim().toLowerCase()),
+  );
+  if (explicitModes.has('ultra')) return 'ultra';
+  return 'sharded';
+}
+
 function fitsCompactPromptBudget(jobPayloads, policy, { safetyMarginBytes = 0 } = {}) {
   if (!Array.isArray(jobPayloads) || jobPayloads.length === 0) return true;
   const first = jobPayloads[0];
-  const sliceCount = jobPayloads.length;
-  const resolvedMode = sliceCount > 1
-    ? (first.modeExplicit && first.mode === 'ultra' ? 'ultra' : 'sharded')
-    : (first.mode || 'deep');
+  const resolvedMode = resolveBurstMode(jobPayloads);
   const effectiveEffort = first.effort ? String(first.effort).trim().toLowerCase() : null;
   const expectedOutputs = jobPayloads.map((j, i) => j.expectedOutput || `slice-${i + 1}.md`);
-  const sampleBurstId = 'burst-0000000000000000';
+  const sampleBurstId = 'b-000000000000';
   const sampleAttemptId = 'att-0000000000000000';
-  const sampleNonce = '0'.repeat(16);
+  const sampleNonce = '0'.repeat(32);
   const sampleSinkDir = path.join(policy.localOutDir, 'runs', sampleAttemptId);
   const packs = jobPayloads.map((_, i) => ({ file: `${sampleBurstId}-pack-${i + 1}.txt` }));
   const slices = jobPayloads.map((_, i) => ({ sliceId: i + 1, packFiles: [`${sampleBurstId}-pack-${i + 1}.txt`] }));
@@ -1730,9 +1743,10 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
           while (widthCap >= seedReq) {
             const group = [candSeed];
             const groupPayloads = [candSeedPayload];
-            const usedOutputsLower = new Set([seedOut.toLowerCase()]);
+            const usedOutputsLower = new Set([normalizeOutputKey(seedOut)]);
             const usedInputs = new Set(candSeedInputs);
             let maxRequired = seedReq;
+            const seedExplicitMode = candSeedPayload.modeExplicit ? String(candSeedPayload.mode || '').trim().toLowerCase() : null;
 
             for (let i = 0; i < eligible.length && group.length < seedLimit; i += 1) {
               if (i === s) continue;
@@ -1747,7 +1761,9 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
               if (cand.model !== candSeed.model || cand.effort !== candSeed.effort) continue;
               const candPayload = parsedPayloads[i];
               if (isExplicitSingleContextMode(candPayload)) continue;
-              if (candSeedPayload.modeExplicit && candPayload.modeExplicit && candPayload.mode !== candSeedPayload.mode) continue;
+              const candExplicitMode = candPayload.modeExplicit ? String(candPayload.mode || '').trim().toLowerCase() : null;
+              if (seedExplicitMode !== candExplicitMode && (seedExplicitMode === 'ultra' || candExplicitMode === 'ultra')) continue;
+              if (seedExplicitMode && candExplicitMode && seedExplicitMode !== candExplicitMode) continue;
               if (String(candPayload.gitTree || '') !== seedGitTree || String(candPayload.base || '') !== seedBase) continue;
               if (String(candPayload.hostChecks || '') !== seedHostChecks
                 || String(candPayload.qualityBar || '') !== seedQualityBar
@@ -1768,9 +1784,10 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
               }
               if (overlaps) continue;
               const candOut = candPayload.expectedOutput || `slice-${group.length + 1}.md`;
-              if (usedOutputsLower.has(candOut.toLowerCase())) continue;
+              const candOutKey = normalizeOutputKey(candOut);
+              if (usedOutputsLower.has(candOutKey)) continue;
               if (!fitsCompactPromptBudget([...groupPayloads, candPayload], policy, { safetyMarginBytes: 128 })) continue;
-              usedOutputsLower.add(candOut.toLowerCase());
+              usedOutputsLower.add(candOutKey);
               for (const k of candInputs) usedInputs.add(k);
               group.push(cand);
               groupPayloads.push(candPayload);
@@ -1886,7 +1903,7 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
         db.prepare(`
           INSERT INTO attempt_slices (attempt_id, slice_id, expected_output, expected_output_lower, job_id)
           VALUES (?, ?, ?, ?, ?)
-        `).run(attemptId, sliceId, expectedOutput, expectedOutput.toLowerCase(), j.job_id);
+        `).run(attemptId, sliceId, expectedOutput, normalizeOutputKey(expectedOutput), j.job_id);
         const upd = db.prepare("UPDATE jobs SET state = 'RESERVED', rev = rev + 1 WHERE job_id = ? AND state = 'QUEUED' AND rev = ?").run(j.job_id, j.rev);
         if (upd.changes !== 1) {
           throw new GateRefusalError('rev-mismatch', j.job_id, `Job ${j.job_id} changed state concurrently during pop-burst`);
@@ -2086,9 +2103,8 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
   const stageNonce = randomBytes(6).toString('hex');
   const stageOutDir = path.join(canonicalControl, 'staged', `${attemptId}-${stageNonce}`);
   const hasPerSliceSpecs = sliceRows.length > 1 && sliceFileAssignments.every((arr) => arr.length > 0);
-  const resolvedMode = sliceRows.length > 1
-    ? (firstJob.modeExplicit && firstJob.mode === 'ultra' ? 'ultra' : 'sharded')
-    : (firstJob.mode || 'deep');
+  const allSliceJobs = sliceRows.map((sr) => JSON.parse(sr.payload_json));
+  const resolvedMode = resolveBurstMode(allSliceJobs);
   const stageOpts = {
     mode: resolvedMode,
     ...(firstJob.effort ? { effort: String(firstJob.effort).trim().toLowerCase() } : {}),
@@ -2264,6 +2280,7 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
     }
     // If post-pack compact prompt overflow still occurred on RESERVED, atomically release the attempt so the queue is never stranded!
     if (!sealedCommitted && /Compact prompt exceeded/i.test(String(err?.message || ''))) {
+      let recoveryErr = null;
       try {
         const relDb = openQueueDb(canonicalControl);
         try {
@@ -2273,19 +2290,35 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
             if (cur && cur.state === 'RESERVED' && Number(cur.rev) === Number(rev)) {
               const targetAttemptState = sliceRows.length > 1 ? 'CANCELLED' : 'BLOCKED';
               const targetJobState = sliceRows.length > 1 ? 'QUEUED' : 'FAILED';
-              relDb.prepare('UPDATE attempts SET state = ?, rev = rev + 1, updated_at = ? WHERE attempt_id = ? AND state = \'RESERVED\' AND rev = ?')
-                .run(targetAttemptState, effectiveNow, attemptId, Number(rev));
-              relDb.prepare(`
-                UPDATE jobs SET state = ?, rev = rev + 1, updated_at = ?
+              const attUpd = relDb.prepare(
+                "UPDATE attempts SET state = ?, rev = rev + 1, updated_at = ? WHERE attempt_id = ? AND state = 'RESERVED' AND rev = ?",
+              ).run(targetAttemptState, effectiveNow, attemptId, Number(rev));
+              if (attUpd.changes !== 1) {
+                throw new Error(`Failed to release RESERVED attempt ${attemptId} (changes=${attUpd.changes})`);
+              }
+              const jobUpd = relDb.prepare(`
+                UPDATE jobs SET state = ?, rev = rev + 1
                 WHERE job_id IN (SELECT job_id FROM attempt_slices WHERE attempt_id = ?) AND state = 'RESERVED'
-              `).run(targetJobState, effectiveNow, attemptId);
+              `).run(targetJobState, attemptId);
+              if (jobUpd.changes !== sliceRows.length) {
+                throw new Error(`Expected ${sliceRows.length} RESERVED job(s) updated to ${targetJobState}, got ${jobUpd.changes}`);
+              }
               appendEvent(relDb, { attemptId, kind: targetAttemptState, reason: 'compact-prompt-overflow', at: effectiveNow });
             }
           });
         } finally {
           relDb.close();
         }
-      } catch { /* best-effort release */ }
+      } catch (rErr) {
+        recoveryErr = rErr;
+      }
+      if (recoveryErr) {
+        const combined = new Error(
+          `${err?.message || String(err)}; additionally failed to release RESERVED attempt ${attemptId}: ${recoveryErr?.message || String(recoveryErr)}`,
+        );
+        combined.cause = err;
+        throw combined;
+      }
     }
     throw err;
   }
@@ -2327,16 +2360,20 @@ export function permitAttempt({ controlDir, attemptId, rev, requestId, nowMs = n
         const resultState = cur.result_state || 'NONE';
         if (cur.state === 'SEND_INTENT' && resultState === 'NONE') {
           return {
-            exitCode: replay.exitCode,
+            exitCode: 5,
             payload: {
-              ...replay.payload,
-              sendAllowed: true,
+              ok: false,
+              op: 'permit',
+              sendAllowed: false,
+              reason: 'AMBIGUOUS_REPLAY_RECONCILE_REQUIRED',
+              attemptId,
               state: cur.state,
               resultState,
               rev: Number(cur.rev),
               replayed: true,
               ambiguousReplay: true,
-              note: 'Historical SEND_INTENT permit replayed; confirm no prior handoff was sent before sending',
+              priorPermit: replay.payload,
+              note: 'Historical SEND_INTENT permit replayed while delivery is unconfirmed; inspect sink/attempt and record receipt (accepted, unknown_delivery, or blocked) instead of resending',
             },
           };
         }
@@ -2422,7 +2459,7 @@ function normalizeSliceDigestsInput(sliceDigests) {
       const out = item.output.trim();
       const sha = item.sha256.trim().toLowerCase();
       if (!SHA256_HEX_RE.test(sha)) throw new GateRefusalError('invalid-sha256', out, 'Slice digest must be exact 64-hex SHA-256');
-      const key = out.toLowerCase();
+      const key = normalizeOutputKey(out);
       if (map.has(key)) throw new GateRefusalError('duplicate-slice-digest', out, `Duplicate slice digest for "${out}"`);
       map.set(key, { output: out, sha256: sha });
     }
@@ -2431,7 +2468,7 @@ function normalizeSliceDigestsInput(sliceDigests) {
       if (typeof rawSha !== 'string' || !SHA256_HEX_RE.test(rawSha.trim())) {
         throw new GateRefusalError('invalid-sha256', out, 'Slice digest must be exact 64-hex SHA-256');
       }
-      const key = out.trim().toLowerCase();
+      const key = normalizeOutputKey(out.trim());
       if (map.has(key)) throw new GateRefusalError('duplicate-slice-digest', out, `Duplicate slice digest for "${out}"`);
       map.set(key, { output: out.trim(), sha256: rawSha.trim().toLowerCase() });
     }
@@ -2528,7 +2565,7 @@ export function recordReceipt({
           }
           const orderedPairs = [];
           for (const sr of sliceRows) {
-            const entry = sliceDigestMap.get(sr.expected_output.toLowerCase());
+            const entry = sliceDigestMap.get(normalizeOutputKey(sr.expected_output));
             if (!entry || entry.output !== sr.expected_output) {
               throw new GateRefusalError('missing-slice-digest', sr.expected_output, `Missing exact slice digest for "${sr.expected_output}"`);
             }
@@ -2553,7 +2590,7 @@ export function recordReceipt({
             throw new GateRefusalError('conflicting-batch-receipt', attemptId, 'Conflicting batch_valid digest against previously recorded receipt');
           }
           for (const sr of sliceRows) {
-            const entry = sliceDigestMap.get(sr.expected_output.toLowerCase());
+            const entry = sliceDigestMap.get(normalizeOutputKey(sr.expected_output));
             db.prepare('UPDATE attempt_slices SET output_sha256 = ? WHERE attempt_id = ? AND slice_id = ?').run(entry.sha256, attemptId, sr.slice_id);
           }
           nextBatchSha = canonicalEnvelopeSha;

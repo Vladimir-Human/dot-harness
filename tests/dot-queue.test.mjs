@@ -334,13 +334,17 @@ test('enforces queue state-machine invariants: UNKNOWN_DELIVERY replay order, pe
   assert.deepEqual([...manifest.slices[0].files].sort(), ['src/a.mjs', 'src/b.mjs']);
   assert.deepEqual(manifest.slices[1].files, ['src/c.mjs']);
 
-  // Permit with req-id 'perm-orig' -> SEND_INTENT; idempotent replay while still in SEND_INTENT keeps sendAllowed=true AND flags ambiguousReplay=true!
+  // Permit with req-id 'perm-orig' -> SEND_INTENT; replaying while unconfirmed MUST exit 5 with sendAllowed=false (AMBIGUOUS_REPLAY_RECONCILE_REQUIRED)!
   const perm = JSON.parse(runQueue(['permit', '--queue', fx.controlDir, '--attempt', pop.attemptId, '--rev', String(stg.rev), '--request-id', 'perm-orig', '--json']).stdout);
   assert.equal(perm.sendAllowed, true);
-  const replayInSendIntent = JSON.parse(runQueue(['permit', '--queue', fx.controlDir, '--attempt', pop.attemptId, '--rev', String(stg.rev), '--request-id', 'perm-orig', '--json']).stdout);
-  assert.equal(replayInSendIntent.sendAllowed, true);
+  const replayInSendIntentRes = runQueue(['permit', '--queue', fx.controlDir, '--attempt', pop.attemptId, '--rev', String(stg.rev), '--request-id', 'perm-orig', '--json']);
+  assert.equal(replayInSendIntentRes.status, 5, replayInSendIntentRes.stdout);
+  const replayInSendIntent = JSON.parse(replayInSendIntentRes.stdout);
+  assert.equal(replayInSendIntent.sendAllowed, false);
+  assert.equal(replayInSendIntent.reason, 'AMBIGUOUS_REPLAY_RECONCILE_REQUIRED');
   assert.equal(replayInSendIntent.replayed, true);
   assert.equal(replayInSendIntent.ambiguousReplay, true);
+  assert.equal(replayInSendIntent.priorPermit?.sendAllowed, true);
 
   // Transition to UNKNOWN_DELIVERY (exit 5)
   const unk = runQueue(['receipt', '--queue', fx.controlDir, '--attempt', pop.attemptId, '--event', 'unknown_delivery', '--rev', String(perm.rev), '--request-id', 'unk-1', '--reason', 'timeout', '--json']);
@@ -617,7 +621,7 @@ test('enforces requiredWidth against chosen count, concurrent 2-process pop-burs
   const stgPb = runQueue(['stage', '--queue', fxPromptBudget.controlDir, '--attempt', popPb.attemptId, '--rev', String(popPb.rev), '--json']);
   assert.equal(stgPb.status, 0, stgPb.stderr);
 
-  // Concurrent 2-process stage retry on same RESERVED rev: strictly 1 seals and all its returned manifest/prompt/pack paths remain intact on disk!
+  // Concurrent 2-process stage retry on same RESERVED rev: strictly 1 seals and all its returned manifest/prompt/pack bytes & SHA-256 digests remain intact on disk!
   const fxStageRace = makeEnv('stage-race');
   assert.equal(runQueue(['init', '--control-dir', fxStageRace.controlDir, '--repo', fxStageRace.repo, '--local-out', fxStageRace.localOut, '--json']).status, 0);
   const jSr = writeJob(fxStageRace.base, 'j-sr.json', { task: 'Stage race', consumer: 'c', files: ['src/a.mjs'] });
@@ -630,11 +634,105 @@ test('enforces requiredWidth against chosen count, concurrent 2-process pop-burs
   const stSorted = [st1, st2].sort((a, b) => a.status - b.status);
   assert.deepEqual(stSorted.map((r) => r.status), [0, 2]);
   const stWin = JSON.parse(stSorted[0].stdout);
-  assert.equal(existsSync(stWin.manifestPath), true, 'Winning SEALED manifestPath must survive losing retry cleanup');
-  assert.equal(existsSync(stWin.promptPath), true, 'Winning SEALED promptPath must survive losing retry cleanup');
-  for (const pk of stWin.packPaths) {
-    assert.equal(existsSync(pk), true, `Winning SEALED pack ${pk} must survive losing retry cleanup`);
+  const winManifestBuf = readFileSync(stWin.manifestPath);
+  assert.equal(createHash('sha256').update(winManifestBuf).digest('hex'), stWin.manifestSha256, 'Winning manifest bytes must match manifestSha256');
+  const winManifest = JSON.parse(winManifestBuf.toString('utf8'));
+  assert.ok(Array.isArray(stWin.packPaths) && stWin.packPaths.length === winManifest.packs.length && stWin.packPaths.length >= 1);
+  for (let idx = 0; idx < winManifest.packs.length; idx += 1) {
+    const pkMeta = winManifest.packs[idx];
+    const pkPath = stWin.packPaths[idx];
+    const pkBuf = readFileSync(pkPath);
+    assert.equal(pkBuf.length, pkMeta.bytes, `Pack ${pkMeta.file} byte length mismatch`);
+    assert.equal(createHash('sha256').update(pkBuf).digest('hex'), pkMeta.sha256, `Pack ${pkMeta.file} SHA-256 mismatch`);
   }
+  assert.match(readFileSync(stWin.promptPath, 'utf8'), /Stage race/);
+
+  // Explicit 'ultra' mode is NEVER downgraded to 'sharded' by an implicit seed regardless of arrival order!
+  for (const ultraFirst of [false, true]) {
+    const fxUltra = makeEnv(`ultra-order-${ultraFirst ? 'first' : 'second'}`);
+    assert.equal(runQueue(['init', '--control-dir', fxUltra.controlDir, '--repo', fxUltra.repo, '--local-out', fxUltra.localOut, '--json']).status, 0);
+    const jImp = writeJob(fxUltra.base, 'j-imp.json', { projectId: 'u', scopeId: '1', task: 'Implicit job', consumer: 'c', files: ['src/a.mjs'] });
+    const jUlt = writeJob(fxUltra.base, 'j-ult.json', { projectId: 'u', scopeId: '2', task: 'Explicit ultra job', consumer: 'c', files: ['src/b.mjs'], mode: 'ultra' });
+    const pair = ultraFirst ? [[jUlt, 'u-1'], [jImp, 'u-2']] : [[jImp, 'u-1'], [jUlt, 'u-2']];
+    for (const [jf, rid] of pair) {
+      assert.equal(runQueue(['enqueue', '--queue', fxUltra.controlDir, '--job', jf, '--request-id', rid, '--json']).status, 0);
+    }
+    const pop1 = JSON.parse(runQueue(['pop-burst', '--queue', fxUltra.controlDir, '--max-slots', '3', '--executor', 'dot', '--json']).stdout);
+    assert.equal(pop1.slices.length, 1, `Implicit and explicit ultra jobs must not coalesce (ultraFirst=${ultraFirst})`);
+    const stg1 = JSON.parse(runQueue(['stage', '--queue', fxUltra.controlDir, '--attempt', pop1.attemptId, '--rev', String(pop1.rev), '--json']).stdout);
+    assert.equal(JSON.parse(readFileSync(stg1.manifestPath, 'utf8')).mode, ultraFirst ? 'ultra' : 'deep');
+  }
+
+  // NFC vs NFD canonically equivalent expectedOutput names ('café.md' vs 'cafe\u0301.md') MUST NOT coalesce into an unstageable burst!
+  const fxNfc = makeEnv('nfc-nfd-outputs');
+  assert.equal(runQueue(['init', '--control-dir', fxNfc.controlDir, '--repo', fxNfc.repo, '--local-out', fxNfc.localOut, '--json']).status, 0);
+  const jNfc = writeJob(fxNfc.base, 'j-nfc.json', { projectId: 'nf', scopeId: '1', task: 'NFC out', consumer: 'c', files: ['src/a.mjs'], expectedOutput: 'caf\u00e9.md' });
+  const jNfd = writeJob(fxNfc.base, 'j-nfd.json', { projectId: 'nf', scopeId: '2', task: 'NFD out', consumer: 'c', files: ['src/b.mjs'], expectedOutput: 'cafe\u0301.md' });
+  assert.equal(runQueue(['enqueue', '--queue', fxNfc.controlDir, '--job', jNfc, '--request-id', 'nf-1', '--json']).status, 0);
+  assert.equal(runQueue(['enqueue', '--queue', fxNfc.controlDir, '--job', jNfd, '--request-id', 'nf-2', '--json']).status, 0);
+  const popNfc = JSON.parse(runQueue(['pop-burst', '--queue', fxNfc.controlDir, '--max-slots', '3', '--executor', 'dot', '--json']).stdout);
+  assert.equal(popNfc.slices.length, 1, 'NFC/NFD equivalent expected outputs must not be coalesced');
+  assert.equal(runQueue(['stage', '--queue', fxNfc.controlDir, '--attempt', popNfc.attemptId, '--rev', String(popNfc.rev), '--json']).status, 0);
+
+  // Prompt-overflow rollback on REAL SQLite schema releases BOTH 1-job (BLOCKED/FAILED) and multi-job (CANCELLED/QUEUED) reservations so unrelated jobs pop cleanly!
+  const fxOv1 = makeEnv('overflow-recovery-single');
+  assert.equal(runQueue(['init', '--control-dir', fxOv1.controlDir, '--repo', fxOv1.repo, '--local-out', fxOv1.localOut, '--json']).status, 0);
+  const jOv1 = writeJob(fxOv1.base, 'j-ov1.json', { projectId: 'ov1', scopeId: '1', task: 'Single overflow', consumer: 'c', files: ['src/a.mjs'] });
+  const jRel1 = writeJob(fxOv1.base, 'j-rel1.json', { projectId: 'ov1', scopeId: '2', task: 'Unrelated job', consumer: 'other', files: ['src/b.mjs'] });
+  const enqOv1 = JSON.parse(runQueue(['enqueue', '--queue', fxOv1.controlDir, '--job', jOv1, '--request-id', 'ov1-1', '--json']).stdout);
+  assert.equal(runQueue(['enqueue', '--queue', fxOv1.controlDir, '--job', jRel1, '--request-id', 'ov1-2', '--json']).status, 0);
+  const popOv1 = JSON.parse(runQueue(['pop-burst', '--queue', fxOv1.controlDir, '--max-slots', '1', '--executor', 'dot', '--json']).stdout);
+  // Trigger real post-pack compact-prompt overflow in stageDotPack without bypassing SQLite schema!
+  const dbOv1 = openQueueDb(fxOv1.controlDir);
+  try {
+    const row = dbOv1.prepare('SELECT payload_json FROM jobs WHERE job_id = ?').get(enqOv1.jobId);
+    const mut = { ...JSON.parse(row.payload_json), task: 'X'.repeat(4200) };
+    dbOv1.prepare('UPDATE jobs SET payload_json = ? WHERE job_id = ?').run(JSON.stringify(mut), enqOv1.jobId);
+  } finally {
+    dbOv1.close();
+  }
+  const stgOv1 = runQueue(['stage', '--queue', fxOv1.controlDir, '--attempt', popOv1.attemptId, '--rev', String(popOv1.rev), '--json']);
+  assert.notEqual(stgOv1.status, 0);
+  const dbOv1After = openQueueDb(fxOv1.controlDir, { readonly: true });
+  try {
+    assert.equal(dbOv1After.prepare('SELECT state FROM attempts WHERE attempt_id = ?').get(popOv1.attemptId).state, 'BLOCKED');
+    assert.equal(dbOv1After.prepare('SELECT state FROM jobs WHERE job_id = ?').get(enqOv1.jobId).state, 'FAILED');
+  } finally {
+    dbOv1After.close();
+  }
+  const popNext1 = runQueue(['pop-burst', '--queue', fxOv1.controlDir, '--max-slots', '1', '--executor', 'dot', '--json']);
+  assert.equal(popNext1.status, 0, `Unrelated job must pop after 1-job overflow rollback: ${popNext1.stdout} ${popNext1.stderr}`);
+
+  const fxOv2 = makeEnv('overflow-recovery-multi');
+  assert.equal(runQueue(['init', '--control-dir', fxOv2.controlDir, '--repo', fxOv2.repo, '--local-out', fxOv2.localOut, '--json']).status, 0);
+  const jOv2a = writeJob(fxOv2.base, 'j-ov2a.json', { projectId: 'ov2', scopeId: '1', task: 'Multi A', consumer: 'c', files: ['src/a.mjs'] });
+  const jOv2b = writeJob(fxOv2.base, 'j-ov2b.json', { projectId: 'ov2', scopeId: '2', task: 'Multi B', consumer: 'c', files: ['src/b.mjs'] });
+  const enqOv2a = JSON.parse(runQueue(['enqueue', '--queue', fxOv2.controlDir, '--job', jOv2a, '--request-id', 'ov2-1', '--json']).stdout);
+  const enqOv2b = JSON.parse(runQueue(['enqueue', '--queue', fxOv2.controlDir, '--job', jOv2b, '--request-id', 'ov2-2', '--json']).stdout);
+  const popOv2 = JSON.parse(runQueue(['pop-burst', '--queue', fxOv2.controlDir, '--max-slots', '2', '--executor', 'dot', '--json']).stdout);
+  assert.equal(popOv2.slices.length, 2);
+  const dbOv2 = openQueueDb(fxOv2.controlDir);
+  try {
+    const row = dbOv2.prepare('SELECT payload_json FROM jobs WHERE job_id = ?').get(enqOv2a.jobId);
+    const mut = { ...JSON.parse(row.payload_json), task: 'Y'.repeat(4200) };
+    dbOv2.prepare('UPDATE jobs SET payload_json = ? WHERE job_id = ?').run(JSON.stringify(mut), enqOv2a.jobId);
+  } finally {
+    dbOv2.close();
+  }
+  const stgOv2 = runQueue(['stage', '--queue', fxOv2.controlDir, '--attempt', popOv2.attemptId, '--rev', String(popOv2.rev), '--json']);
+  assert.notEqual(stgOv2.status, 0);
+  const dbOv2After = openQueueDb(fxOv2.controlDir, { readonly: true });
+  try {
+    assert.equal(dbOv2After.prepare('SELECT state FROM attempts WHERE attempt_id = ?').get(popOv2.attemptId).state, 'CANCELLED');
+    assert.equal(dbOv2After.prepare('SELECT state FROM jobs WHERE job_id = ?').get(enqOv2a.jobId).state, 'QUEUED');
+    assert.equal(dbOv2After.prepare('SELECT state FROM jobs WHERE job_id = ?').get(enqOv2b.jobId).state, 'QUEUED');
+  } finally {
+    dbOv2After.close();
+  }
+  const jUnrel2 = writeJob(fxOv2.base, 'j-unrel2.json', { projectId: 'ov2', scopeId: '3', task: 'Unrelated C', consumer: 'other', files: ['src/c.mjs'], tier: 0 });
+  assert.equal(runQueue(['enqueue', '--queue', fxOv2.controlDir, '--job', jUnrel2, '--request-id', 'ov2-3', '--json']).status, 0);
+  const popNext2 = runQueue(['pop-burst', '--queue', fxOv2.controlDir, '--max-slots', '1', '--executor', 'dot', '--json']);
+  assert.equal(popNext2.status, 0, `Unrelated job must pop after multi-job overflow rollback: ${popNext2.stdout} ${popNext2.stderr}`);
 
   // withImmediateTx does NOT retry application errors whose message contains "blocked"
   const txDb = openQueueDb(fxRace.controlDir);

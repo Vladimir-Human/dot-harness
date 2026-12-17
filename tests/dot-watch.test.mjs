@@ -237,15 +237,12 @@ test('final-batch mutation (valid A -> mutated valid B via onBeforeFinalBatch) e
   assert.equal(delRes.exitCode, 2);
   assert.equal(delRes.reason, 'VERIFIED_COPY_TAMPERED');
 
-  // Failed terminal batch receipt write revokes already-published verified copies (published=false, exitCode=2)!
+  // Late terminal batch receipt write failure (injected AFTER verified copy is written!) MUST revoke verified copy (published=false, exitCode=2)!
   const fxBadRec = makeFixture('receipt-write-fail-revokes');
   const bm = fxBadRec.staged.manifest.files[0];
-  writeFileSync(
-    path.join(fxBadRec.reportDir, 'slice-1.md'),
-    `checked: ${bm.rel}\nnot checked: none\nSee \`${bm.rel}:1\` (sha256=${bm.sha256Short}).\n${END_OF_REPORT_MARKER}\n`,
-    'utf8',
-  );
-  mkdirSync(path.join(fxBadRec.receiptDir, 'batch-receipt.json'), { recursive: true });
+  const badRecBody = `checked: ${bm.rel}\nnot checked: none\nSee \`${bm.rel}:1\` (sha256=${bm.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxBadRec.reportDir, 'slice-1.md'), badRecBody, 'utf8');
+  let sawVerifiedBeforeReceiptFail = false;
   const badRecRes = await watchDotBurst({
     manifestPath: fxBadRec.staged.manifestPath,
     reportDir: fxBadRec.reportDir,
@@ -256,9 +253,19 @@ test('final-batch mutation (valid A -> mutated valid B via onBeforeFinalBatch) e
     settleMs: 80,
     allowShortSettle: true,
     timeoutSec: 5,
+    onBeforeFinalBatch: ({ verifiedDir }) => {
+      const vPath = path.join(verifiedDir, 'slice-1.md');
+      sawVerifiedBeforeReceiptFail = existsSync(vPath) && readFileSync(vPath, 'utf8') === badRecBody;
+      mkdirSync(path.join(fxBadRec.receiptDir, 'batch-receipt.json'), { recursive: true });
+    },
   });
+  assert.equal(sawVerifiedBeforeReceiptFail, true, 'Verified copy must have been published before late terminal receipt write failure');
   assert.equal(badRecRes.exitCode, 2);
   assert.equal(badRecRes.published, false);
+  assert.ok(
+    badRecRes.hardFailures.some((h) => /receipt/i.test(String(h.reason || h.detail || ''))),
+    `Expected terminal receipt write diagnostic, got ${JSON.stringify(badRecRes.hardFailures)}`,
+  );
   assert.equal(existsSync(path.join(fxBadRec.verifiedDir, 'slice-1.md')), false, 'Verified copy must be revoked if terminal batch receipt write fails');
 
   // Zero-arrival watchdog timeout reports published: false and publishedSlices: []!

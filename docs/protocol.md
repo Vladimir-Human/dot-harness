@@ -1,6 +1,6 @@
-# dot-harness Review Protocol (v0.1.0)
+# dot-harness Review Protocol (v0.1.1)
 
-This specification defines the on-disk artifacts, disjoint directory zones, Witness Firewall rules, SQLite WAL queue state machine, local arrival watcher, and report contract schemas implemented by `@vladimir-human/dot-harness` `0.1.0`.
+This specification defines the on-disk artifacts, disjoint directory zones, Witness Firewall rules, SQLite WAL queue state machine, local arrival watcher, and report contract schemas implemented by `@vladimir-human/dot-harness` `0.1.1`.
 
 A manual single-report review can skip `dot-queue` and `dot-watch` and go straight from `dot-stage` to `dot-triage`. Skipping those stages trades away queue idempotency, `UNKNOWN_DELIVERY` tracking, and settled verified-copy publication.
 
@@ -196,7 +196,7 @@ When preparing blind reviews or repairs where hidden test suites or expected ans
 
 ```text
 1. Reserve & seal:   init -> enqueue --request-id <key> -> pop-burst -> stage --attempt <id> --rev <n>
-2. Permit & handoff: permit --attempt <id> --rev <n> --request-id <key> (require exit 0, sendAllowed===true; if ambiguousReplay===true stop and reconcile before sending)
+2. Permit & handoff: permit --attempt <id> --rev <n> --request-id <key> (require exit 0 AND sendAllowed===true; any replay exits 5 / sendAllowed===false)
                      -> [manual handoff] -> receipt --attempt <id> --event accepted | unknown_delivery | blocked --rev <n> --request-id <key>
 3. Watch & triage:   dot-watch --manifest <sealed-manifest> --expected-manifest-sha256 <pin> --report-dir <sink> --verified-dir <vdir> --receipt-dir <rdir>
                      + dot-triage --report-dir <vdir> --manifest <sealed-manifest> --root <repo> --strict --separate-drift
@@ -251,7 +251,7 @@ Minimal standard job vs protected repair job:
   - `enqueue`, `permit`, and `receipt` also require `--request-id <key>` for idempotency.
 - **Zero auto-retry on `UNKNOWN_DELIVERY` (exit `5`) and strict `sendAllowed` check:** `permit` checks `attempts.state` **before** replaying historical idempotency records:
   - In `UNKNOWN_DELIVERY`: returns exit `5`, `sendAllowed: false`, `reason: "UNKNOWN_DELIVERY_NO_AUTO_RETRY"` — even when replaying a previously succeeded `requestId`. The attempt continues holding capacity (`UNKNOWN_DELIVERY_OCCUPIED`, exit `6` on `pop-burst`) until reconciled via `receipt`.
-  - In `SEND_INTENT` (only while `result_state === 'NONE'`): replaying the same `requestId` returns exit `0` with `sendAllowed: true` and `ambiguousReplay: true` (stop and confirm whether the earlier send already departed; if outcome remains unknown, record `unknown_delivery` and do not resend). Once any slice or batch receipt exists (`SLICE_READY`, `BATCH_VALID`, `CONSUMED`), replay returns `sendAllowed: false`.
+  - In `SEND_INTENT` (while `result_state === 'NONE'`): replaying the same `requestId` returns exit `5`, `sendAllowed: false`, `reason: "AMBIGUOUS_REPLAY_RECONCILE_REQUIRED"`, and `ambiguousReplay: true` (only the first committed `SEALED -> SEND_INTENT` transition ever returns `sendAllowed: true`; stop, inspect the original handoff/sink, and record an explicit receipt). Once any slice or batch receipt exists (`SLICE_READY`, `BATCH_VALID`, `CONSUMED`), replay also returns `sendAllowed: false`.
   - For all other states past `SEND_INTENT` (`ACCEPTED`, `FINISHED`, `BLOCKED`, `CANCELLED`): replay returns exit `0` with `sendAllowed: false`. Operators and automation must perform a manual handoff **only** when `permit` exits `0` **and** returns `sendAllowed === true`.
 - **Canonical `batch_sha256` & consumer-scoped `ack`:**
   - **Single-slice attempt (`1` slice):** Pass either `--sha256 <64-hex>` or a 1-item `--slice-digests`. Both normalize to `batch_sha256 = lowercase(slice_1_sha256)`.

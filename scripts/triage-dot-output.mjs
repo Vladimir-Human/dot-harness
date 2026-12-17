@@ -585,11 +585,12 @@ function extractDeclaredSlicesCompleted(parsed, executionMeta) {
   return { present: true, valid: true, conflict: false, ids: hasNested ? nestedIds : topIds };
 }
 
-function detectMalformedFindingsJsonFence(reportText) {
+function scanFindingsJsonFences(reportText) {
   const lines = String(reportText || '').replace(/\r\n?/g, '\n').split('\n');
   let openFence = null;
   let isJsonFence = false;
   let body = [];
+  const fences = [];
   for (const line of lines) {
     if (!openFence) {
       const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -610,14 +611,19 @@ function detectMalformedFindingsJsonFence(reportText) {
         if (isJsonFence) {
           const raw = body.join('\n').trim();
           if (/"findings"\s*:/.test(raw)) {
+            let parsed = null;
+            let malformedDetail = '';
             try {
               const obj = JSON.parse(raw);
               if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !Array.isArray(obj.findings)) {
-                return { malformed: true, detail: 'fenced JSON findings block does not contain an array "findings" property' };
+                malformedDetail = 'fenced JSON findings block does not contain an array "findings" property';
+              } else {
+                parsed = obj;
               }
             } catch {
-              return { malformed: true, detail: 'fenced JSON findings block failed strict JSON.parse' };
+              malformedDetail = 'fenced JSON findings block failed strict JSON.parse';
             }
+            fences.push({ parsed, malformedDetail });
           }
         }
         openFence = null;
@@ -628,20 +634,134 @@ function detectMalformedFindingsJsonFence(reportText) {
       }
     }
   }
-  return { malformed: false, detail: '' };
+  return { fences };
+}
+
+function validateDeclaredSlicesCoverage(decl, {
+  fileName,
+  validSliceIds,
+  expectedSliceId = null,
+  hasUnsatOrConflict = false,
+  claimedBySliceId = null,
+}) {
+  const errs = [];
+  if (!decl || !decl.present) return errs;
+  if (!decl.valid) {
+    errs.push({
+      file: fileName,
+      reason: 'invalid-slices-completed',
+      detail: `${fileName}: slices_completed must be an array of positive safe integers`,
+    });
+    return errs;
+  }
+  if (decl.conflict) {
+    errs.push({
+      file: fileName,
+      reason: 'slice-coverage-mismatch',
+      detail: `${fileName}: top-level slices_completed disagrees with execution_meta.slices_completed`,
+    });
+    return errs;
+  }
+  const seenInFile = new Set();
+  let dupInFile = false;
+  for (const id of decl.ids) {
+    if (seenInFile.has(id)) dupInFile = true;
+    seenInFile.add(id);
+  }
+  if (dupInFile) {
+    errs.push({
+      file: fileName,
+      reason: 'slice-coverage-mismatch',
+      detail: `${fileName}: slices_completed contains duplicate slice IDs (${JSON.stringify(decl.ids)})`,
+    });
+  }
+  if (expectedSliceId !== null) {
+    const foreignOrOutOfRange = decl.ids.filter((id) => !validSliceIds.has(id) || id !== expectedSliceId);
+    if (foreignOrOutOfRange.length > 0) {
+      errs.push({
+        file: fileName,
+        reason: 'slice-coverage-mismatch',
+        detail: `${fileName}: slices_completed ${JSON.stringify(decl.ids)} does not match expected slice ${expectedSliceId}`,
+      });
+    }
+    if (!seenInFile.has(expectedSliceId) && !(hasUnsatOrConflict && decl.ids.length === 0)) {
+      errs.push({
+        file: fileName,
+        reason: 'slice-coverage-mismatch',
+        detail: `${fileName}: slices_completed ${JSON.stringify(decl.ids)} omits expected slice ${expectedSliceId}`,
+      });
+    }
+  } else {
+    const foreignOrOutOfRange = decl.ids.filter((id) => !validSliceIds.has(id));
+    if (foreignOrOutOfRange.length > 0) {
+      errs.push({
+        file: fileName,
+        reason: 'slice-coverage-mismatch',
+        detail: `${fileName}: slices_completed ${JSON.stringify(decl.ids)} contains slice ID(s) outside manifest slices ${JSON.stringify([...validSliceIds])}`,
+      });
+    }
+    if (decl.ids.length === 0 && !hasUnsatOrConflict) {
+      errs.push({
+        file: fileName,
+        reason: 'slice-coverage-mismatch',
+        detail: `${fileName}: slices_completed [] declares non-completion without an UNSAT/SPEC_CONFLICT block`,
+      });
+    }
+  }
+  if (claimedBySliceId) {
+    for (const id of seenInFile) {
+      if (claimedBySliceId.has(id)) {
+        errs.push({
+          file: fileName,
+          reason: 'duplicate-slice-coverage',
+          detail: `${fileName}: slice ${id} already claimed by "${claimedBySliceId.get(id)}"`,
+        });
+      } else {
+        claimedBySliceId.set(id, fileName);
+      }
+    }
+  }
+  return errs;
 }
 
 function extractStructuredFindings(reportText) {
-  const parsed = parseFindings(reportText);
+  const { fences } = scanFindingsJsonFences(reportText);
+  let parsed = null;
+  if (fences.length > 0) {
+    const malformed = fences.find((f) => f.malformedDetail);
+    if (malformed) {
+      return {
+        parsed: null,
+        citations: [],
+        executionMeta: null,
+        declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
+        malformedFindingsJson: true,
+        malformedFindingsDetail: malformed.malformedDetail,
+      };
+    }
+    if (fences.length > 1) {
+      return {
+        parsed: null,
+        citations: [],
+        executionMeta: null,
+        declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
+        malformedFindingsJson: true,
+        malformedFindingsDetail: `found ${fences.length} competing JSON findings fences; expected exactly 1`,
+      };
+    }
+    parsed = fences[0].parsed;
+  } else {
+    // Legacy unfenced fallback only when no top-level JSON findings fence is present.
+    parsed = parseFindings(reportText);
+  }
   if (!parsed) {
-    const malformedCheck = detectMalformedFindingsJsonFence(reportText);
     return {
       parsed: null,
       citations: [],
       executionMeta: null,
       declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
-      malformedFindingsJson: malformedCheck.malformed,
-      malformedFindingsDetail: malformedCheck.detail,
+      malformedFindingsJson: false,
+      malformedFindingsDetail: '',
     };
   }
 
@@ -1453,6 +1573,20 @@ export function triageDotOutput({
         detail: `${auditValidation.invalidCount} of ${findingsCount} structured JSON findings failed audit-findings-v2 schema validation (${sampleErrors})`,
       });
     }
+    if (!effectiveTruncated && structured.declaredSlicesCompleted.present) {
+      const rawSlices = Array.isArray(manifest.slices) && manifest.slices.length > 0 ? manifest.slices : [{ sliceId: 1 }];
+      const validSliceIds = new Set(
+        rawSlices.map((sl, idx) => (Number.isSafeInteger(sl?.sliceId) && sl.sliceId >= 1 ? sl.sliceId : idx + 1)),
+      );
+      const expectedSingleId = validSliceIds.size === 1 ? [...validSliceIds][0] : null;
+      const sliceErrs = validateDeclaredSlicesCoverage(structured.declaredSlicesCompleted, {
+        fileName: reportFileName,
+        validSliceIds,
+        expectedSliceId: expectedSingleId,
+        hasUnsatOrConflict: unsatBlocks.length > 0,
+      });
+      contractErrors.push(...sliceErrs);
+    }
 
     // Validate EVERY citation across JSON and markdown without pre-validation deduplication.
     const workspaceCache = new Map();
@@ -2212,7 +2346,6 @@ export function triageDotReportDir({
   let truncatedFileCount = 0;
 
   if (canonicalReportDir) {
-    const multiSlice = validEntries.length > 1;
     const claimedBySliceId = new Map();
     const validSliceIds = new Set(
       validEntries.map((_, idx) => (
@@ -2258,64 +2391,17 @@ export function triageDotReportDir({
         continue;
       }
 
-      if (multiSlice && !sv.truncated) {
+      if (!sv.truncated) {
         const decl = sv._declaredSlicesCompleted
           || extractDeclaredSlicesCompleted(null, sv.executionMeta);
         if (decl.present) {
-          const sliceCoverageErrors = [];
-          if (!decl.valid) {
-            sliceCoverageErrors.push({
-              file: fileName,
-              reason: 'invalid-slices-completed',
-              detail: `${fileName}: slices_completed must be an array of positive safe integers`,
-            });
-          } else if (decl.conflict) {
-            sliceCoverageErrors.push({
-              file: fileName,
-              reason: 'slice-coverage-mismatch',
-              detail: `${fileName}: top-level slices_completed disagrees with execution_meta.slices_completed`,
-            });
-          } else {
-            const seenInFile = new Set();
-            let dupInFile = false;
-            for (const id of decl.ids) {
-              if (seenInFile.has(id)) dupInFile = true;
-              seenInFile.add(id);
-            }
-            if (dupInFile) {
-              sliceCoverageErrors.push({
-                file: fileName,
-                reason: 'slice-coverage-mismatch',
-                detail: `${fileName}: slices_completed contains duplicate slice IDs (${JSON.stringify(decl.ids)})`,
-              });
-            }
-            const foreignOrOutOfRange = decl.ids.filter((id) => !validSliceIds.has(id) || id !== expectedSliceId);
-            if (foreignOrOutOfRange.length > 0) {
-              sliceCoverageErrors.push({
-                file: fileName,
-                reason: 'slice-coverage-mismatch',
-                detail: `${fileName}: slices_completed ${JSON.stringify(decl.ids)} does not match expected slice ${expectedSliceId}`,
-              });
-            }
-            if (!seenInFile.has(expectedSliceId) && !(sv.hasUnsatOrConflict && decl.ids.length === 0)) {
-              sliceCoverageErrors.push({
-                file: fileName,
-                reason: 'slice-coverage-mismatch',
-                detail: `${fileName}: slices_completed ${JSON.stringify(decl.ids)} omits expected slice ${expectedSliceId}`,
-              });
-            }
-            for (const id of seenInFile) {
-              if (claimedBySliceId.has(id)) {
-                sliceCoverageErrors.push({
-                  file: fileName,
-                  reason: 'duplicate-slice-coverage',
-                  detail: `${fileName}: slice ${id} already claimed by "${claimedBySliceId.get(id)}"`,
-                });
-              } else {
-                claimedBySliceId.set(id, fileName);
-              }
-            }
-          }
+          const sliceCoverageErrors = validateDeclaredSlicesCoverage(decl, {
+            fileName,
+            validSliceIds,
+            expectedSliceId,
+            hasUnsatOrConflict: sv.hasUnsatOrConflict,
+            claimedBySliceId,
+          });
           if (sliceCoverageErrors.length > 0) {
             sv.contractErrors.push(...sliceCoverageErrors);
             sv.complete = false;

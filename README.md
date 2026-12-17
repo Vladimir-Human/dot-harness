@@ -16,21 +16,21 @@ For anchored reviews (`audit-findings-v2`), `dot-harness` checks cited paths, li
 
 *Independent offline CLI; not affiliated with OpenAI or Graphviz. Originally built for manual file handoffs to isolated web/cloud assistants, it works with any human reviewer, local model, or hosted assistant — no cookies, `auth.json`, or undocumented private APIs (full trademark notice below).*
 
-The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed **and untracked** files plus a synthetic unified diff patch — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift. Some review contracts check less by design: `design-md` validates envelope only when no manifest anchors appear, line bounds only when a citation omits its SHA-256 digest, or both when line and SHA are present; `heal-v2` validates only envelope structure (not repair correctness); valid empty `{"findings": []}` audits pass `--strict`; and `dot-harness` never judges reviewer intent or claim truth.
+The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed **and untracked** files plus a synthetic unified diff patch — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift.
 
 ## Offline quickstart
 
 Requires **Node.js >= 24.15.0** (Linux, macOS, or Windows). No account, API key, global install, or npm registry access is needed.
 
-Start from a cloned checkout (`cd dot-harness`) or unpack a checksum-verified [v0.1.0 release](https://github.com/Vladimir-Human/dot-harness/releases/tag/v0.1.0) tarball into an empty temporary directory after checking `SHA256SUMS.txt`:
+Start from a cloned checkout (`cd dot-harness`) or unpack a checksum-verified [v0.1.1 release](https://github.com/Vladimir-Human/dot-harness/releases/tag/v0.1.1) tarball into an empty temporary directory after checking `SHA256SUMS.txt`:
 
 ```sh
-tar -xf ./vladimir-human-dot-harness-0.1.0.tgz
+tar -xf ./vladimir-human-dot-harness-0.1.1.tgz
 cd package
 node bin/dot-harness.mjs --version
 ```
 
-Try the interactive 15-second citation quiz first — predict `0` (anchored), `3` (snapshot valid, live file changed), and `2` (bad anchor on an edited file) against the real CLI, or omit `--ask` for a non-interactive replay:
+`node examples/catch.mjs --ask` — 15 seconds, no account, network, or model: three model citations, one edited file; commit to an exit code before the real CLI prints it (omit `--ask` for a non-interactive replay):
 
 ```sh
 node examples/catch.mjs --ask
@@ -136,16 +136,16 @@ Remove the `./demo-roundtrip` and `./demo-pack` directories created in this sess
 
 ### Optional global install
 
-To place `dot-harness`, `dot-stage`, `dot-queue`, `dot-watch`, and `dot-triage` on your `PATH`, choose either the checksum-verified release tarball (to verify the packed archive bytes against `SHA256SUMS.txt`) or a GitHub source install (requires network access; installing from a Git tag or even a full 40-hex commit SHA pins the Git source revision, not the separately built npm tarball bytes):
+To place `dot-harness`, `dot-stage`, `dot-queue`, `dot-watch`, and `dot-triage` on your `PATH`, choose either the checksum-verified release tarball (to verify the packed archive bytes against `SHA256SUMS.txt`) or a GitHub source install (requires network access; `#v0.1.1` is a convenience lookup because Git tags can move — for a fixed source revision use a verified full 40-hex commit SHA, which pins source commits rather than the separately built `.tgz` archive bytes):
 
 ```sh
 # Offline from the directory holding the verified .tgz
-# (if you are still inside package/, use ../vladimir-human-dot-harness-0.1.0.tgz):
+# (if you are still inside package/, use ../vladimir-human-dot-harness-0.1.1.tgz):
 npm install -g --offline --ignore-scripts --no-audit --no-fund \
-  ./vladimir-human-dot-harness-0.1.0.tgz
+  ./vladimir-human-dot-harness-0.1.1.tgz
 
-# Or tag-based source install from GitHub (requires network access):
-npm install -g github:Vladimir-Human/dot-harness#v0.1.0
+# Convenience lookup by tag from GitHub (network; for a fixed source pin, replace #v0.1.1 with #<40-hex-commit-sha>):
+npm install -g github:Vladimir-Human/dot-harness#v0.1.1
 
 dot-harness --version
 ```
@@ -185,7 +185,7 @@ The unified `dot-harness` binary (`./bin/dot-harness.mjs`) dispatches `stage`, `
 
 `dot-triage` checks line bounds and the full-file SHA-256 against the staged manifest (note that `files[].lines` uses `split('\n').length`, so a file ending with LF includes a terminal empty coordinate that downstream annotation tools should skip). It intentionally enforces fail-closed line + SHA-256 matching rather than fuzzy `tree-sitter` re-anchoring: exit `3` (`DRIFT_ONLY`) refuses to silently slide an old finding onto modified logic where the bug may have moved or disappeared.
 
-When a manual handoff's outcome is unconfirmed, record it with `dot-queue receipt --event unknown_delivery` so `dot-queue` transitions the attempt to `UNKNOWN_DELIVERY` (exit **5**). Once recorded, replaying an older `permit` request ID cannot override that state (`sendAllowed: false`, holding capacity until explicitly reconciled); if a replay occurs earlier while still in `SEND_INTENT`, `dot-queue` flags `ambiguousReplay: true` so you stop and confirm whether the first send departed before acting.
+Only the first committed `SEALED -> SEND_INTENT` transition returns `sendAllowed: true` (exit **0**). Replaying an older `permit` request ID while delivery is unconfirmed exits **5** with `sendAllowed: false` (`AMBIGUOUS_REPLAY_RECONCILE_REQUIRED` in `SEND_INTENT`, or `UNKNOWN_DELIVERY_NO_AUTO_RETRY` once recorded via `dot-queue receipt --event unknown_delivery`) and holds capacity until you inspect the original handoff and reconcile it explicitly.
 
 | Exit code | Meaning | Next step |
 |---|---|---|
@@ -194,7 +194,7 @@ When a manual handoff's outcome is unconfirmed, record it with `dot-queue receip
 | `2` | Hard policy, security, hygiene, contract, tamper, or mutation-revocation failure — or any `--strict` / `--separate-drift` failure (including `UNSAT_OR_CONFLICT`). | Reject the input or output; check diagnostics without copying sensitive values. |
 | `3` | Pure workspace drift only (`DRIFT_ONLY`, requires `--separate-drift` + `--root`). | Citations matched the original snapshot; compare against the modified working tree or re-stage. |
 | `4` | Partial arrival, missing slices under `--once`, or watcher soft deadline (`--timeout-sec`). | Wait for remaining outputs or investigate the incomplete batch; do not acknowledge it as complete. |
-| `5` | `UNKNOWN_DELIVERY` in `dot-queue`. | Inspect the original handoff and sink; never auto-resend. |
+| `5` | `UNKNOWN_DELIVERY` or unconfirmed `SEND_INTENT` permit replay in `dot-queue` (`sendAllowed: false`). | Inspect the original handoff and sink; record a receipt and never auto-resend. |
 | `6` | Queue hold (`HOLD`) in `dot-queue pop-burst` (paused, empty, backpressure, busy slot, or unmet `requiredWidth`). | Check `dot-queue status` and wait for capacity, backlog drain, or resume. |
 
 ## Agent skill and host integration
@@ -243,6 +243,7 @@ npx skills add Vladimir-Human/dot-harness
 - **Clipboard egress (`--clip`):** Clipboard copying is opt-in and off by default. `dot-harness` never clears the clipboard afterward; OS clipboard history, cloud sync, or other desktop applications running as your user can retain or read the prompt. Leave `--clip` off whenever clipboard history crosses a trust boundary.
 - **Heuristic screening limits:** `dot-stage` blocks common secret patterns and credential filenames, and optional `--deny-glob` / `--needle-file` guard known protected files and test vectors, but no regex scanner proves a pack is safe to disclose. Pair `dot-stage` with dedicated pre-stage secret scanners such as `gitleaks` or `trufflehog` on sensitive repositories, and inspect staged files before sharing.
 - **Bounded arrival snapshot check, not remote authorship:** `dot-watch` performs a bounded check over observed snapshots during watching (`O_NOFOLLOW` on POSIX, best-effort pre-open/post-open checks on Windows, `nlink === 1`), enforcing `>= 3,000 ms` SHA-256 quiescence in **publish mode** (`--verified-dir` and/or `--receipt-dir`). `--once` performs a single point-in-time inspection with no stability window and no publication, and receipt-only mode (`--receipt-dir` without `--verified-dir`) writes JSON receipts without copying report files. To obtain a verified snapshot independent of later sink edits, pass `--verified-dir`, require final batch verification to succeed, and consume from `--verified-dir` (re-verifying its recorded SHA-256 digest on deferred reads). Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status. Neither `dot-watch` nor `dot-triage` can cryptographically prove which remote model or account wrote the bytes.
+- **Contract scope:** Contract modes differ by design (`design-md` validates envelope and any manifest anchors present; `heal-v2` validates envelope structure, not patch correctness; valid empty `{"findings": []}` audits pass `--strict`); `dot-harness` verifies anchors and framing, not reasoning, authorship, or claim truth.
 - **Single-user host boundary:** All commands run as the invoking OS user. Another process running as the same user or root/administrator can alter both the control plane and the sink.
 
 See [docs/protocol.md](docs/protocol.md) for the wire format, contract schemas, and state-machine specification, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
