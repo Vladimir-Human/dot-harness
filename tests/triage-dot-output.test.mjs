@@ -829,3 +829,67 @@ test('Wave-4 regressions (DOT-P1-4, DOT-P1-5, A-#10): single-file allowedSliceFi
     assert.equal(parseHealV2Reply(raw).kind, 'Malformed');
   }
 });
+
+test('evidenceSummary and Evidence Basis markdown line distinguish rooted, unrooted, zero-anchor, drifted, failed, and legacy results', () => {
+  const base = path.join(scratchRoot, 'evidence-basis-test');
+  const repo = path.join(base, 'repo');
+  const sink = path.join(base, 'sink');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(sink, { recursive: true });
+  const aPath = path.join(repo, 'src', 'a.mjs');
+  writeFileSync(aPath, 'export const a = 1;\n', 'utf8');
+
+  const staged = stageDotPack({
+    files: [aPath],
+    root: repo,
+    mode: 'deep',
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['slice-1.md'],
+    out: path.join(base, 'stage'),
+  });
+  const mA = staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const cleanRep = `checked: ${mA.rel}\nnot checked: none\nSee \`${mA.rel}:1\` (sha256=${mA.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(sink, 'slice-1.md'), cleanRep, 'utf8');
+
+  // 1) Rooted single-file + batch render concise Evidence Basis line with cited-anchors-checked.
+  const singleRooted = triageDotOutput({ reportText: cleanRep, reportFileName: 'slice-1.md', manifest: staged.manifest, rootDir: repo });
+  assert.equal(singleRooted.evidenceSummary?.checker, 'local-host');
+  assert.equal(singleRooted.evidenceSummary?.artifactBasis, 'inspected-only');
+  assert.equal(singleRooted.evidenceSummary?.rootEvidence, 'cited-anchors-checked');
+  const singleMd = formatMarkdownReport(singleRooted);
+  assert.match(singleMd, /- \*\*Evidence Basis:\*\* local-host \(inspected-only; root: cited-anchors-checked; observed: /);
+
+  const batchRooted = triageDotReportDir({ reportDir: sink, manifest: staged.manifest, rootDir: repo });
+  assert.equal(batchRooted.evidenceSummary?.rootEvidence, 'cited-anchors-checked');
+  assert.match(formatMarkdownReport(batchRooted), /- \*\*Evidence Basis:\*\* local-host \(inspected-only; root: cited-anchors-checked; observed: /);
+
+  // 2) Unrooted render reports root: not-requested.
+  const singleUnrooted = triageDotOutput({ reportText: cleanRep, reportFileName: 'slice-1.md', manifest: staged.manifest });
+  assert.equal(singleUnrooted.evidenceSummary?.rootEvidence, 'not-requested');
+  assert.match(formatMarkdownReport(singleUnrooted), /- \*\*Evidence Basis:\*\* local-host \(inspected-only; root: not-requested; observed: /);
+
+  // 3) design-md with 0 live anchors + --root reports root: not-observed (never fresh!).
+  const designRep = `checked: spec\nnot checked: none\nNo file anchors.\n${END_OF_REPORT_MARKER}\n`;
+  const designZero = triageDotOutput({ reportText: designRep, reportFileName: 'slice-1.md', manifest: staged.manifest, rootDir: repo, contract: 'design-md' });
+  assert.equal(designZero.citationCheck, 'envelope-only');
+  assert.equal(designZero.evidenceSummary?.rootEvidence, 'not-observed');
+  assert.match(formatMarkdownReport(designZero), /root: not-observed/);
+
+  // 4) Legacy result object lacking evidenceSummary renders not-recorded (never fresh!).
+  const legacyClone = { ...singleRooted };
+  delete legacyClone.evidenceSummary;
+  assert.match(formatMarkdownReport(legacyClone), /- \*\*Evidence Basis:\*\* local-host \(not-recorded; root: not-recorded\)/);
+
+  // 5) Drifted workspace reports root: drifted; non-regular workspace file reports root: failed.
+  writeFileSync(aPath, 'export const a = 2;\n', 'utf8');
+  const singleDrifted = triageDotOutput({ reportText: cleanRep, reportFileName: 'slice-1.md', manifest: staged.manifest, rootDir: repo });
+  assert.equal(singleDrifted.evidenceSummary?.rootEvidence, 'drifted');
+  assert.match(formatMarkdownReport(singleDrifted), /root: drifted/);
+
+  rmSync(aPath, { force: true });
+  mkdirSync(aPath, { recursive: true });
+  const singleFailed = triageDotOutput({ reportText: cleanRep, reportFileName: 'slice-1.md', manifest: staged.manifest, rootDir: repo });
+  assert.equal(singleFailed.evidenceSummary?.rootEvidence, 'failed');
+  assert.match(formatMarkdownReport(singleFailed), /root: failed/);
+});

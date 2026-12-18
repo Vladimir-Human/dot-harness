@@ -1097,3 +1097,416 @@ test('Wave-4 regressions (A-#11, A-O-07, SB-P2-1, SB-P2-2): stray file in sink f
   assert.equal(u10Stray.exitCode, 2, JSON.stringify(u10Stray));
   assert.ok(u10Stray.hardFailures.some((h) => h.reason === 'unexpected-sink-entry'), JSON.stringify(u10Stray.hardFailures));
 });
+
+test('Restart receipt reuse re-evaluates live --root read-only with cold/restart parity (unchanged, drift, missing, unreadable, unrooted)', async () => {
+  const fx = makeFixture('restart-root-parity');
+  const aMeta = fx.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const aPath = path.join(fx.repo, 'src', 'a.mjs');
+  const origA = readFileSync(aPath);
+  const validRep = `checked: ${aMeta.rel}\nnot checked: none\nSee \`${aMeta.rel}:1\` (sha256=${aMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fx.reportDir, 'slice-1.md'), validRep, 'utf8');
+
+  // 1) Initial fresh rooted commit.
+  const coldClean = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldClean.exitCode, 0, JSON.stringify(coldClean));
+  assert.equal(coldClean.reason, 'BATCH_VALID');
+  assert.equal(coldClean.published, true);
+
+  const receiptPath = path.join(fx.receiptDir, 'batch-receipt.json');
+  const verifiedCopyPath = path.join(fx.verifiedDir, 'slice-1.md');
+  const historicalReceiptBytes = readFileSync(receiptPath);
+  const historicalVerifiedBytes = readFileSync(verifiedCopyPath);
+  const historicalVerifiedAt = coldClean.verifiedAt;
+  assert.equal(typeof historicalVerifiedAt, 'string');
+
+  const assertHistoricalUntouched = (label) => {
+    assert.deepEqual(readFileSync(receiptPath), historicalReceiptBytes, `${label}: historical batch-receipt.json must stay byte-identical`);
+    assert.deepEqual(readFileSync(verifiedCopyPath), historicalVerifiedBytes, `${label}: historical verified copy must stay byte-identical`);
+  };
+
+  // Helper: cold rooted inspection on the exact same report bytes via separate fresh dirs.
+  const runColdRooted = async (tag, { separateDrift = false } = {}) => watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: path.join(fx.base, 'cold-check', tag, 'receipts'),
+    verifiedDir: path.join(fx.base, 'cold-check', tag, 'verified'),
+    rootDir: fx.repo,
+    separateDrift,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+
+  // 2) Restart rooted with unchanged live workspace -> matches cold clean (exit 0).
+  const restartClean = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(restartClean.exitCode, coldClean.exitCode, JSON.stringify(restartClean));
+  assert.equal(restartClean.reason, coldClean.reason);
+  assert.equal(restartClean.ok, true);
+  assert.equal(restartClean.deliveryOk, true);
+  assert.equal(restartClean.reusedVerifiedBatch, true);
+  assert.equal(restartClean.verifiedAt, historicalVerifiedAt);
+  assertHistoricalUntouched('restart-clean');
+
+  // 3) Pure workspace drift: cold vs restart MUST agree both WITH and WITHOUT --separate-drift!
+  writeFileSync(aPath, `${origA.toString('utf8')}export const drifted = 99;\n`, 'utf8');
+
+  const coldDriftSep = await runColdRooted('drift-sep', { separateDrift: true });
+  const restartDriftSep = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldDriftSep.exitCode, 3, JSON.stringify(coldDriftSep));
+  assert.equal(restartDriftSep.exitCode, coldDriftSep.exitCode, `Restart rooted must detect live drift with --separate-drift: ${JSON.stringify(restartDriftSep)}`);
+  assert.equal(restartDriftSep.reason, coldDriftSep.reason);
+  assert.equal(restartDriftSep.ok, false);
+  assert.equal(restartDriftSep.deliveryOk, false);
+  assert.equal(restartDriftSep.reusedVerifiedBatch, true);
+  assert.equal(restartDriftSep.verifiedAt, historicalVerifiedAt);
+  assert.equal(restartDriftSep.batch?.driftOnly, true);
+  assertHistoricalUntouched('restart-drift-sep');
+
+  const coldDriftStrict = await runColdRooted('drift-strict', { separateDrift: false });
+  const restartDriftStrict = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldDriftStrict.exitCode, 2, JSON.stringify(coldDriftStrict));
+  assert.equal(coldDriftStrict.reason, 'STALE_OR_INCOMPLETE');
+  assert.equal(restartDriftStrict.exitCode, coldDriftStrict.exitCode, JSON.stringify(restartDriftStrict));
+  assert.equal(restartDriftStrict.reason, coldDriftStrict.reason);
+  assert.equal(restartDriftStrict.ok, false);
+  assert.equal(restartDriftStrict.reusedVerifiedBatch, true);
+  assert.equal(restartDriftStrict.verifiedAt, historicalVerifiedAt);
+  assertHistoricalUntouched('restart-drift-strict');
+
+  // 4) Missing anchor file (ENOENT) in live workspace: cold vs restart MUST agree both with and without --separate-drift!
+  rmSync(aPath, { force: true });
+  const coldMissingSep = await runColdRooted('missing-sep', { separateDrift: true });
+  const restartMissingSep = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldMissingSep.exitCode, 3, JSON.stringify(coldMissingSep));
+  assert.equal(restartMissingSep.exitCode, coldMissingSep.exitCode, JSON.stringify(restartMissingSep));
+  assert.equal(restartMissingSep.reason, coldMissingSep.reason);
+  assert.equal(restartMissingSep.batch?.staleOrIncompleteAnchors?.[0]?.reason, 'missing-in-workspace');
+  assert.equal(restartMissingSep.verifiedAt, historicalVerifiedAt);
+  assertHistoricalUntouched('restart-missing-sep');
+
+  const coldMissingStrict = await runColdRooted('missing-strict', { separateDrift: false });
+  const restartMissingStrict = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldMissingStrict.exitCode, 2, JSON.stringify(coldMissingStrict));
+  assert.equal(restartMissingStrict.exitCode, coldMissingStrict.exitCode, JSON.stringify(restartMissingStrict));
+  assert.equal(restartMissingStrict.reason, coldMissingStrict.reason);
+  assertHistoricalUntouched('restart-missing-strict');
+
+  // 5) Unreadable / non-regular anchor in live workspace (directory replacing regular file & invalid UTF-8 bytes):
+  // MUST fail exit 2 even with --separate-drift: true on BOTH cold and restart!
+  mkdirSync(aPath, { recursive: true });
+  const coldDirAnchor = await runColdRooted('dir-anchor', { separateDrift: true });
+  const restartDirAnchor = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldDirAnchor.exitCode, 2, JSON.stringify(coldDirAnchor));
+  assert.equal(coldDirAnchor.ok, false);
+  assert.equal(coldDirAnchor.hardFailures?.some((h) => h.reason === 'workspace-not-regular-file'), true);
+  assert.equal(coldDirAnchor.evidenceSummary?.rootEvidence, 'failed');
+  assert.equal(restartDirAnchor.exitCode, coldDirAnchor.exitCode, JSON.stringify(restartDirAnchor));
+  assert.equal(restartDirAnchor.reason, 'VERIFICATION_FAIL');
+  assert.equal(restartDirAnchor.ok, false);
+  assert.equal(restartDirAnchor.batch?.unverifiedOrOutOfRange?.some((u) => u.reason === 'workspace-not-regular-file'), true);
+  assert.equal(restartDirAnchor.evidenceSummary?.rootEvidence, 'failed');
+  assert.equal(restartDirAnchor.verifiedAt, historicalVerifiedAt);
+  assertHistoricalUntouched('restart-dir-anchor');
+
+  rmSync(aPath, { recursive: true, force: true });
+  writeFileSync(aPath, Buffer.from([0xff, 0xfe, 0x00, 0x80]));
+  const coldUnreadable = await runColdRooted('unreadable-anchor', { separateDrift: true });
+  const restartUnreadable = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldUnreadable.exitCode, 2, JSON.stringify(coldUnreadable));
+  assert.equal(coldUnreadable.ok, false);
+  assert.equal(coldUnreadable.hardFailures?.some((h) => h.reason === 'workspace-unreadable'), true);
+  assert.equal(coldUnreadable.evidenceSummary?.rootEvidence, 'failed');
+  assert.equal(restartUnreadable.exitCode, coldUnreadable.exitCode, JSON.stringify(restartUnreadable));
+  assert.equal(restartUnreadable.reason, 'VERIFICATION_FAIL');
+  assert.equal(restartUnreadable.batch?.unverifiedOrOutOfRange?.some((u) => u.reason === 'workspace-unreadable'), true);
+  assert.equal(restartUnreadable.evidenceSummary?.rootEvidence, 'failed');
+  assertHistoricalUntouched('restart-unreadable-anchor');
+
+  // 6) Unrooted restart reuse is explicitly artifact-only (does not evaluate broken live root).
+  const restartUnrooted = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(restartUnrooted.exitCode, 0, JSON.stringify(restartUnrooted));
+  assert.equal(restartUnrooted.reason, 'BATCH_VALID');
+  assert.equal(restartUnrooted.reusedVerifiedBatch, true);
+  assert.equal(restartUnrooted.verifiedAt, historicalVerifiedAt);
+  assertHistoricalUntouched('restart-unrooted');
+
+  // 7) Mutable sink edit after commit MUST NOT corrupt rooted restart evaluation (evaluates verified copies, not sink!).
+  writeFileSync(aPath, origA);
+  writeFileSync(path.join(fx.reportDir, 'slice-1.md'), 'TAMPERED SINK COPY WITHOUT SENTINEL\n', 'utf8');
+  const restartAgainstVerified = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(restartAgainstVerified.exitCode, 0, JSON.stringify(restartAgainstVerified));
+  assert.equal(restartAgainstVerified.reusedVerifiedBatch, true);
+  assertHistoricalUntouched('restart-verified-not-sink');
+});
+
+test('Compact host-derived evidenceSummary distinguishes fresh rooted, unrooted, inspect-only, zero-anchor, drifted/failed, and reused/legacy states', async () => {
+  const fx = makeFixture('evidence-summary-rooted');
+  const aMeta = fx.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const aPath = path.join(fx.repo, 'src', 'a.mjs');
+  const origA = readFileSync(aPath);
+  const validRep = `checked: ${aMeta.rel}\nnot checked: none\nSee \`${aMeta.rel}:1\` (sha256=${aMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fx.reportDir, 'slice-1.md'), validRep, 'utf8');
+
+  const freshRooted = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(freshRooted.exitCode, 0, JSON.stringify(freshRooted));
+  assert.equal(freshRooted.evidenceSummary?.checker, 'local-host');
+  assert.equal(freshRooted.evidenceSummary?.artifactBasis, 'settled-verified-copy');
+  assert.equal(freshRooted.evidenceSummary?.rootEvidence, 'cited-anchors-checked');
+  assert.equal(typeof freshRooted.evidenceSummary?.observedAt, 'string');
+
+  const reuseRootedClean = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseRootedClean.exitCode, 0);
+  assert.equal(reuseRootedClean.evidenceSummary?.checker, 'local-host');
+  assert.equal(reuseRootedClean.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseRootedClean.evidenceSummary?.rootEvidence, 'cited-anchors-checked');
+
+  const reuseUnrootedFromRooted = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseUnrootedFromRooted.exitCode, 0);
+  assert.equal(reuseUnrootedFromRooted.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseUnrootedFromRooted.evidenceSummary?.rootEvidence, 'historical-only');
+
+  writeFileSync(aPath, `${origA.toString('utf8')}// drift\n`, 'utf8');
+  const reuseDrifted = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseDrifted.exitCode, 3);
+  assert.equal(reuseDrifted.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseDrifted.evidenceSummary?.rootEvidence, 'drifted');
+
+  rmSync(aPath, { force: true });
+  mkdirSync(aPath, { recursive: true });
+  const reuseFailedRoot = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    rootDir: fx.repo,
+    separateDrift: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseFailedRoot.exitCode, 2);
+  assert.equal(reuseFailedRoot.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseFailedRoot.evidenceSummary?.rootEvidence, 'failed');
+
+  // Legacy receipt without evidenceSummary -> unrooted restart reports rootEvidence='not-recorded' (never fresh!).
+  const receiptPath = path.join(fx.receiptDir, 'batch-receipt.json');
+  const legacyObj = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  delete legacyObj.evidenceSummary;
+  writeFileSync(receiptPath, `${JSON.stringify(legacyObj, null, 2)}\n`, 'utf8');
+  const reuseLegacy = await watchDotBurst({
+    manifestPath: fx.staged.manifestPath,
+    reportDir: fx.reportDir,
+    receiptDir: fx.receiptDir,
+    verifiedDir: fx.verifiedDir,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseLegacy.exitCode, 0);
+  assert.equal(reuseLegacy.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseLegacy.evidenceSummary?.rootEvidence, 'not-recorded');
+
+  // Distinguish inspect-only (--once), fresh unrooted, and 0-anchor design-md rooted ('not-observed').
+  const fxDesign = makeFixture('evidence-summary-design', { contract: 'design-md' });
+  const designRep = `checked: spec\nnot checked: runtime\n\n# Architecture Note\nNo file anchors cited.\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxDesign.reportDir, 'slice-1.md'), designRep, 'utf8');
+
+  const onceNoRoot = await watchDotBurst({
+    manifestPath: fxDesign.staged.manifestPath,
+    reportDir: fxDesign.reportDir,
+    contract: 'design-md',
+    once: true,
+  });
+  assert.equal(onceNoRoot.exitCode, 0);
+  assert.equal(onceNoRoot.evidenceSummary?.artifactBasis, 'inspected-only');
+  assert.equal(onceNoRoot.evidenceSummary?.rootEvidence, 'not-requested');
+
+  const onceRootZeroAnchors = await watchDotBurst({
+    manifestPath: fxDesign.staged.manifestPath,
+    reportDir: fxDesign.reportDir,
+    rootDir: fxDesign.repo,
+    contract: 'design-md',
+    once: true,
+  });
+  assert.equal(onceRootZeroAnchors.exitCode, 0);
+  assert.equal(onceRootZeroAnchors.evidenceSummary?.artifactBasis, 'inspected-only');
+  assert.equal(onceRootZeroAnchors.evidenceSummary?.rootEvidence, 'not-observed');
+
+  const freshUnrooted = await watchDotBurst({
+    manifestPath: fxDesign.staged.manifestPath,
+    reportDir: fxDesign.reportDir,
+    receiptDir: fxDesign.receiptDir,
+    verifiedDir: fxDesign.verifiedDir,
+    contract: 'design-md',
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(freshUnrooted.exitCode, 0);
+  assert.equal(freshUnrooted.evidenceSummary?.artifactBasis, 'settled-verified-copy');
+  assert.equal(freshUnrooted.evidenceSummary?.rootEvidence, 'not-requested');
+
+  const reuseUnrooted = await watchDotBurst({
+    manifestPath: fxDesign.staged.manifestPath,
+    reportDir: fxDesign.reportDir,
+    receiptDir: fxDesign.receiptDir,
+    verifiedDir: fxDesign.verifiedDir,
+    contract: 'design-md',
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseUnrooted.exitCode, 0);
+  assert.equal(reuseUnrooted.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+  assert.equal(reuseUnrooted.evidenceSummary?.rootEvidence, 'not-requested');
+});

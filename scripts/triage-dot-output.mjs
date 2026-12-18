@@ -10,8 +10,8 @@
 // hasUtf8BomBytes / hasBareCrBytes / hasCrBytes / readBoundedUtf8RegularFile / readBoundedRegularFile / verifySliceFileHandle: Enforce O_NOFOLLOW + open-handle nlink===1n, pre/post (dev,ino,size), bounded strict UTF-8 reads, flat containment without reparse points, raw-byte BOM/CR/NUL checks, and contract-specific validation (audit-findings-v2, design-md, heal-v2).
 // extractUnsatBlocks / extractCheckedHeader / extractProseCitations / extractStructuredFindings: Stateful fence-aware parsing of UNSAT/SPEC_CONFLICT blocks, checked/not-checked headers, prose/table citations, and structured JSON findings.
 // inspectWorkspaceFile / evaluateCitation / aggregateEvaluatedCitations / computeDriftSummary: Verify live workspace drift with bounded reads (distinguishing ENOENT from EACCES/EPERM), validate every citation without pre-dedup, preserve exact POSIX path casing, flag conflicting SHAs, and compute strict pure-drift separation.
-// triageDotOutput / triageDotReportDir: Single-file and batch --report-dir verification engines with independent deliveryOk and taskDisposition fields.
-// formatMarkdownReport / parseArgs / runCli: Render safely escaped Markdown or JSON validation output and handle CLI flags (--report, --report-dir, --manifest, --root, --contract, --separate-drift, --allow-crlf, --format, --json, --strict).
+// triageDotOutput / triageDotReportDir: Single-file and batch --report-dir verification engines with independent deliveryOk, taskDisposition, and host-derived evidenceSummary fields.
+// evaluateRootEvidenceFromTriage / buildEvidenceSummary / formatMarkdownReport / parseArgs / runCli: Summarize local-host evidence basis, render safely escaped Markdown or JSON validation output, and handle CLI flags (--report, --report-dir, --manifest, --root, --contract, --separate-drift, --allow-crlf, --format, --json, --strict).
 // END_MODULE_MAP
 
 import { createHash } from 'node:crypto';
@@ -2187,11 +2187,22 @@ export function triageDotOutput({
     incompleteCount,
   });
 
+  const observedAt = new Date().toISOString();
+  const evidenceSummary = buildEvidenceSummary({
+    artifactBasis: 'inspected-only',
+    rootEvidence: evaluateRootEvidenceFromTriage(
+      { verifiedAnchors, staleOrIncompleteAnchors, unverifiedOrOutOfRange },
+      { rootRequested: Boolean(rootDir) },
+    ),
+    observedAt,
+  });
+
   return {
     ok,
     deliveryOk,
     taskDisposition,
     citationCheck: vr.citationCheck,
+    evidenceSummary,
     complete,
     truncated: vr.truncated,
     hasHardFailures,
@@ -2282,6 +2293,60 @@ export function validateExpectedOutputs(expectedOutputs) {
   }
 
   return { validEntries, errors };
+}
+
+const WORKSPACE_ERROR_REASONS = new Set([
+  'unsafe-relative-path',
+  'workspace-unreadable',
+  'escapes-workspace-root',
+  'workspace-not-regular-file',
+  'redaction-check-failed',
+]);
+
+export function evaluateRootEvidenceFromTriage(result, { rootRequested = false } = {}) {
+  if (!rootRequested) return 'not-requested';
+  if (!result || typeof result !== 'object') return 'not-recorded';
+  const verified = Array.isArray(result.verifiedAnchors) ? result.verifiedAnchors : [];
+  const stale = Array.isArray(result.staleOrIncompleteAnchors) ? result.staleOrIncompleteAnchors : [];
+  const unverified = Array.isArray(result.unverifiedOrOutOfRange) ? result.unverifiedOrOutOfRange : [];
+
+  let checkedLiveCount = 0;
+  let hasWorkspaceHardError = false;
+  let hasWorkspaceDrift = false;
+
+  for (const v of verified) {
+    if (v && v.workspace) checkedLiveCount += 1;
+  }
+  for (const s of stale) {
+    if (s && s.workspace) {
+      checkedLiveCount += 1;
+      if (s.workspace.changedSinceStage) hasWorkspaceDrift = true;
+    }
+  }
+  for (const u of unverified) {
+    if (u && WORKSPACE_ERROR_REASONS.has(u.reason)) {
+      checkedLiveCount += 1;
+      hasWorkspaceHardError = true;
+    }
+  }
+
+  if (hasWorkspaceHardError) return 'failed';
+  if (hasWorkspaceDrift) return 'drifted';
+  if (checkedLiveCount === 0) return 'not-observed';
+  return 'cited-anchors-checked';
+}
+
+export function buildEvidenceSummary({
+  artifactBasis = 'inspected-only',
+  rootEvidence = 'not-recorded',
+  observedAt = new Date().toISOString(),
+} = {}) {
+  return {
+    checker: 'local-host',
+    artifactBasis,
+    rootEvidence,
+    observedAt,
+  };
 }
 
 function computeDriftSummary({
@@ -2754,12 +2819,23 @@ export function triageDotReportDir({
     incompleteCount,
   });
 
+  const observedAt = new Date().toISOString();
+  const evidenceSummary = buildEvidenceSummary({
+    artifactBasis: 'inspected-only',
+    rootEvidence: evaluateRootEvidenceFromTriage(
+      { verifiedAnchors, staleOrIncompleteAnchors, unverifiedOrOutOfRange },
+      { rootRequested: Boolean(rootDir) },
+    ),
+    observedAt,
+  });
+
   return {
     batch: true,
     ok,
     deliveryOk,
     taskDisposition,
     citationCheck,
+    evidenceSummary,
     complete,
     truncated: anyTruncated,
     hasHardFailures,
@@ -2827,6 +2903,12 @@ export function formatMarkdownReport(result) {
   const citationsLine = result.citationCheck === 'envelope-only'
     ? `- **Citations:** not evaluated (${result.citationCheck} contract)`
     : `- **Citations:** ${result.summary.verifiedCount} verified / ${result.summary.staleOrIncompleteCount} stale or incomplete (${result.summary.staleCount} drifted, ${result.summary.incompleteCount} missing SHA-256) / ${result.summary.unverifiedCount} unverified or conflicting (${result.summary.conflictCount} SHA conflicts; ${result.summary.totalCitations} raw citations inspected)`;
+  const ev = result.evidenceSummary && typeof result.evidenceSummary === 'object' && !Array.isArray(result.evidenceSummary)
+    ? result.evidenceSummary
+    : null;
+  const evidenceBasisLine = ev
+    ? `- **Evidence Basis:** ${escapeMarkdownInline(ev.checker || 'local-host')} (${escapeMarkdownInline(ev.artifactBasis || 'not-recorded')}; root: ${escapeMarkdownInline(ev.rootEvidence || 'not-recorded')}${ev.observedAt ? `; observed: ${escapeMarkdownInline(ev.observedAt)}` : ''})`
+    : '- **Evidence Basis:** local-host (not-recorded; root: not-recorded)';
 
   if (result.batch) {
     const lines = [
@@ -2836,6 +2918,7 @@ export function formatMarkdownReport(result) {
       `- **Delivery & Hygiene:** ${deliveryLabel} (${result.summary.presentCount}/${result.summary.expectedCount} present, ${result.summary.missingCount} missing, ${result.summary.hardFailureCount} hard failures, ${result.summary.truncatedFileCount} truncated)`,
       `- **Task Disposition:** ${dispositionLabel}`,
       citationsLine,
+      evidenceBasisLine,
       `- **Structured JSON Findings:** ${result.findingsCount} parsed (${result.validFindingsCount} schema-valid)`,
       `- **UNSAT / SPEC_CONFLICT Blocks:** ${result.summary.unsatBlockCount}`,
       '',
@@ -2917,6 +3000,7 @@ export function formatMarkdownReport(result) {
     `- **Task Disposition:** ${dispositionLabel}`,
     `- **Completeness:** ${completenessNote}`,
     citationsLine,
+    evidenceBasisLine,
     `- **Structured JSON Findings:** ${result.findingsCount} parsed (${result.validFindingsCount} schema-valid)`,
   ];
 

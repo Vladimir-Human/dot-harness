@@ -37,6 +37,8 @@ import { inspectNoReparsePath, isWithinRoot, pathKey, realPathNative } from '../
 import { VALID_CONTRACTS, sha256Buf } from './stage-dot-pack.mjs';
 import {
   MAX_REPORT_FILE_BYTES,
+  buildEvidenceSummary,
+  evaluateRootEvidenceFromTriage,
   getAllowedSliceFiles,
   inspectReportDir,
   readBoundedRegularFile,
@@ -55,6 +57,25 @@ const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 const clampTimerMs = (ms, minMs = 10) => Math.min(MAX_TIMER_MS, Math.max(minMs, Math.floor(Number.isFinite(ms) ? ms : minMs)));
 const IN_PROCESS_WATCH_LOCKS = new Set();
+
+export function classifyBatchDisposition(batch, { separateDrift = false } = {}) {
+  if (batch.hasHardFailures) {
+    return { exitCode: 2, reason: 'HYGIENE_OR_CONTRACT_FAIL' };
+  }
+  if (batch.missingOutputs.length > 0 || batch.truncated || batch.unverifiedOrOutOfRange.length > 0) {
+    return { exitCode: 2, reason: 'VERIFICATION_FAIL' };
+  }
+  if (batch.hasUnsatOrConflict) {
+    return { exitCode: 2, reason: 'UNSAT_OR_CONFLICT' };
+  }
+  if (batch.staleOrIncompleteAnchors.length > 0) {
+    if (separateDrift && batch.driftOnly) {
+      return { exitCode: 3, reason: 'DRIFT_ONLY' };
+    }
+    return { exitCode: 2, reason: 'STALE_OR_INCOMPLETE' };
+  }
+  return { exitCode: 0, reason: 'BATCH_VALID' };
+}
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -1207,23 +1228,10 @@ export async function watchDotBurst({
       });
       exitCode = 2;
       reason = 'UNEXPECTED_SINK_ENTRY';
-    } else if (batch.hasHardFailures) {
-      exitCode = 2;
-      reason = 'HYGIENE_OR_CONTRACT_FAIL';
-    } else if (batch.missingOutputs.length > 0 || batch.truncated || batch.unverifiedOrOutOfRange.length > 0) {
-      exitCode = 2;
-      reason = 'VERIFICATION_FAIL';
-    } else if (batch.hasUnsatOrConflict) {
-      exitCode = 2;
-      reason = 'UNSAT_OR_CONFLICT';
-    } else if (batch.staleOrIncompleteAnchors.length > 0) {
-      if (separateDrift && batch.driftOnly) {
-        exitCode = 3;
-        reason = 'DRIFT_ONLY';
-      } else {
-        exitCode = 2;
-        reason = 'STALE_OR_INCOMPLETE';
-      }
+    } else {
+      const disp = classifyBatchDisposition(batch, { separateDrift });
+      exitCode = disp.exitCode;
+      reason = disp.reason;
     }
 
     // SB-P2-2: Publish verified copies + per-slice receipts ONLY AFTER the entire batch gate passed cleanly!
@@ -1346,6 +1354,7 @@ export async function watchDotBurst({
           ? 'VERIFIED_COPY_TAMPERED'
           : (publishFailures[0].reason === 'unexpected-sink-entry' ? 'UNEXPECTED_SINK_ENTRY' : 'PUBLISH_FAILED');
         const hardFailures = mergeUniqueErrors(publishFailures, revocationErrors);
+        const observedAtIso = new Date(nowMs).toISOString();
         const out = {
           exitCode: 2,
           ok: false,
@@ -1363,7 +1372,12 @@ export async function watchDotBurst({
           unexpectedFiles: unexpectedCheck.files,
           hardFailures,
           batch,
-          verifiedAt: new Date(nowMs).toISOString(),
+          evidenceSummary: buildEvidenceSummary({
+            artifactBasis: 'settled-sink-only',
+            rootEvidence: evaluateRootEvidenceFromTriage(batch, { rootRequested: Boolean(canonicalRoot) }),
+            observedAt: observedAtIso,
+          }),
+          verifiedAt: observedAtIso,
         };
         return { mutatedDuringBatch: false, result: applyTerminalBatchReceipt(out, nowMs) };
       }
@@ -1385,6 +1399,18 @@ export async function watchDotBurst({
       }),
     );
 
+    const verifiedAtIso = new Date(nowMs).toISOString();
+    const artifactBasis = once
+      ? 'inspected-only'
+      : (batchPublished
+        ? (canonicalVerifiedDir ? 'settled-verified-copy' : 'settled-receipt-only')
+        : 'settled-sink-only');
+    const evidenceSummary = buildEvidenceSummary({
+      artifactBasis,
+      rootEvidence: evaluateRootEvidenceFromTriage(batch, { rootRequested: Boolean(canonicalRoot) }),
+      observedAt: verifiedAtIso,
+    });
+
     const out = {
       exitCode,
       ok: exitCode === 0,
@@ -1405,7 +1431,8 @@ export async function watchDotBurst({
       ...(combinedHardFailures.length > 0 ? { hardFailures: combinedHardFailures } : {}),
       ...(revocationErrors.length > 0 ? { repairRequired: true, revocationErrors: [...revocationErrors] } : {}),
       batch,
-      verifiedAt: new Date(nowMs).toISOString(),
+      evidenceSummary,
+      verifiedAt: verifiedAtIso,
     };
 
     const finalOut = applyTerminalBatchReceipt(out, nowMs);
@@ -1443,6 +1470,11 @@ export async function watchDotBurst({
         unexpectedFiles: unexpectedCheck.files,
         sliceStates: snap.sliceStates,
         hardFailures: snap.hardFailures,
+        evidenceSummary: buildEvidenceSummary({
+          artifactBasis: 'inspected-only',
+          rootEvidence: canonicalRoot ? 'not-observed' : 'not-requested',
+          observedAt: new Date(wallNowMs).toISOString(),
+        }),
       };
     }
     if (snap.settledValidCount === expectedOutputs.length) {
@@ -1465,6 +1497,11 @@ export async function watchDotBurst({
       sliceStates: snap.sliceStates,
       presentCount: snap.presentCount,
       expectedCount: expectedOutputs.length,
+      evidenceSummary: buildEvidenceSummary({
+        artifactBasis: 'inspected-only',
+        rootEvidence: canonicalRoot ? 'not-observed' : 'not-requested',
+        observedAt: new Date(wallNowMs).toISOString(),
+      }),
     };
   }
 
@@ -1577,7 +1614,95 @@ export async function watchDotBurst({
             }
           }
           if (allCopiesVerified && reconcileFailures.length === 0) {
-            committedReuseResult = { ...priorBatch, reusedVerifiedBatch: true };
+            const reuseObservedAt = new Date().toISOString();
+            const historicalVerifiedAt = typeof priorBatch.verifiedAt === 'string' ? priorBatch.verifiedAt : null;
+
+            if (!canonicalRoot) {
+              // Unrooted restart reuse is explicitly artifact-only: preserve historical receipt without claiming fresh root validation.
+              const priorEv = priorBatch.evidenceSummary && typeof priorBatch.evidenceSummary === 'object' && !Array.isArray(priorBatch.evidenceSummary)
+                ? priorBatch.evidenceSummary
+                : null;
+              const unrootedRootEvidence = priorEv && typeof priorEv.rootEvidence === 'string'
+                ? (priorEv.rootEvidence === 'cited-anchors-checked' ? 'historical-only' : 'not-requested')
+                : 'not-recorded';
+              committedReuseResult = {
+                ...priorBatch,
+                reusedVerifiedBatch: true,
+                historicalVerifiedAt,
+                observedAt: reuseObservedAt,
+                evidenceSummary: buildEvidenceSummary({
+                  artifactBasis: 'reused-verified-copy',
+                  rootEvidence: unrootedRootEvidence,
+                  observedAt: reuseObservedAt,
+                }),
+              };
+            } else {
+              // Rooted restart reuse: evaluate live --root read-only against committed verified copies + pinned manifest
+              // using the exact same pure disposition rules as fresh acceptance, WITHOUT mutating historical batch-receipt.json!
+              let liveBatch = null;
+              try {
+                liveBatch = triageDotReportDir({
+                  reportDir: canonicalVerifiedDir,
+                  manifest,
+                  rootDir: canonicalRoot,
+                  maxFileBytes,
+                  contract: effectiveContract,
+                  allowCrlf,
+                  strictSchema,
+                });
+              } catch (liveErr) {
+                reconcileFailures.push({
+                  file: '--root',
+                  reason: 'live-root-check-failed',
+                  detail: `Failed evaluating live --root against committed verified copies (${liveErr?.message || 'ERR'})`,
+                });
+              }
+
+              if (liveBatch) {
+                // Re-verify no committed verified copy mutated during read-only live-root triage.
+                let copiesStillMatch = true;
+                for (const fileName of expectedOutputs) {
+                  const expectedSha = String(priorBatch.sliceDigests[fileName] || '').trim().toLowerCase();
+                  const liveFile = liveBatch.files.find((f) => f.file === fileName);
+                  if (!liveFile || !liveFile.present || liveFile.sha256 !== expectedSha) {
+                    reconcileFailures.push({
+                      file: fileName,
+                      reason: 'reconcile-required',
+                      detail: `Committed verified copy "${fileName}" changed during live --root re-evaluation`,
+                    });
+                    copiesStillMatch = false;
+                  }
+                }
+                if (copiesStillMatch && reconcileFailures.length === 0) {
+                  const disp = classifyBatchDisposition(liveBatch, { separateDrift });
+                  const rootEvidence = evaluateRootEvidenceFromTriage(liveBatch, { rootRequested: true });
+                  const { hardFailures: _dropPriorHard, ...priorBase } = priorBatch;
+                  void _dropPriorHard;
+                  const liveHardFailures = Array.isArray(liveBatch.hardFailures) ? liveBatch.hardFailures : [];
+                  committedReuseResult = {
+                    ...priorBase,
+                    exitCode: disp.exitCode,
+                    ok: disp.exitCode === 0,
+                    deliveryOk: liveBatch.deliveryOk,
+                    taskDisposition: liveBatch.taskDisposition,
+                    reason: disp.reason,
+                    published: priorBatch.published === true,
+                    strictSchema: Boolean(strictSchema),
+                    reusedVerifiedBatch: true,
+                    historicalVerifiedAt,
+                    verifiedAt: historicalVerifiedAt,
+                    observedAt: reuseObservedAt,
+                    ...(liveHardFailures.length > 0 ? { hardFailures: liveHardFailures } : {}),
+                    batch: liveBatch,
+                    evidenceSummary: buildEvidenceSummary({
+                      artifactBasis: 'reused-verified-copy',
+                      rootEvidence,
+                      observedAt: reuseObservedAt,
+                    }),
+                  };
+                }
+              }
+            }
           }
         } else if (priorBatch?.repairRequired === true) {
           reconcileFailures.push({
@@ -1794,6 +1919,16 @@ export async function watchDotBurst({
               unexpectedCheck.ok ? [] : [unexpectedCheck.error],
               revocationErrors,
             );
+            const wallIso = new Date(wallNowMs).toISOString();
+            const hasWsFailure = allHard.some((h) => (
+              h && (
+                h.reason === 'workspace-not-regular-file'
+                || h.reason === 'workspace-unreadable'
+                || h.reason === 'escapes-workspace-root'
+                || h.reason === 'unsafe-relative-path'
+                || h.reason === 'redaction-check-failed'
+              )
+            ));
             const out = {
               exitCode: 2,
               ok: false,
@@ -1807,7 +1942,12 @@ export async function watchDotBurst({
               sliceStates: snap.sliceStates,
               hardFailures: allHard,
               ...(revocationErrors.length > 0 ? { revocationErrors: [...revocationErrors] } : {}),
-              verifiedAt: new Date(wallNowMs).toISOString(),
+              evidenceSummary: buildEvidenceSummary({
+                artifactBasis: 'settled-sink-only',
+                rootEvidence: canonicalRoot ? (hasWsFailure ? 'failed' : 'not-observed') : 'not-requested',
+                observedAt: wallIso,
+              }),
+              verifiedAt: wallIso,
             };
             finish(applyTerminalBatchReceipt(out, wallNowMs));
             return;
