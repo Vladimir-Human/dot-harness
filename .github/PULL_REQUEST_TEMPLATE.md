@@ -4,22 +4,17 @@
 
 ## Trust Boundary and Compatibility
 
-- [ ] Preserves CLI exit-code contract (`0`–`6`, including `5` `UNKNOWN_DELIVERY` and `6` `HOLD`) and manifest compatibility
+- [ ] Preserves CLI exit-code contract (`0`–`6`, including `3` `DRIFT_ONLY`, `5` `UNKNOWN_DELIVERY`, `6` `HOLD`) and manifest compatibility
 - [ ] Touches security boundaries (secret/witness scanning, `lib/paths.mjs`, SQLite queue transitions, or triage verification)
 - [ ] Updates skill or plugin manifests (`skills/dot-harness/`, `.claude-plugin/`, `.codex-plugin/`, `.cursor-plugin/`, `gemini-extension.json`)
+- [ ] Zero npm dependencies (`"dependencies": {}`; `dev`/`optional`/`peer`/`bundled` absent or `{}`)
 
-## Verification
+## Verification Evidence
 
-<!-- Note your Node.js version, OS(es) tested, and exact commands run. -->
+- **Contract changed:** <!-- Behavior, exit code, schema, or docs/packaging scope -->
+- **Paired normal + refusal check:** <!-- Expected pass + expected fail/drift/tamper behavior -->
+- **Commands, outcome & head/digest:** <!-- OS, Node.js version, `npm run check:fast`, `npm test`, `npm run demo`, and `npm pack` SHA if packaging changed -->
+- **Not checked:** <!-- Explicitly list any unrun OS or scenario -->
+- **Rollback (high-risk changes):** <!-- How to safely revert if this regresses -->
 
-- OS / Node.js version:
-- Commands run:
-
-## Checklist
-
-- [ ] No npm runtime or dev dependencies added (`"dependencies": {}` explicitly present and `"devDependencies"` absent or empty in `package.json`)
-- [ ] `node --test tests/*.test.mjs` passes on Node `>= 24.15.0` with zero `node:sqlite` stderr warnings
-- [ ] `examples/offline-roundtrip` workflow verified (and `npm pack --ignore-scripts --json` checked if packaging changed)
-- [ ] 3-OS portability checked (Linux, Windows junctions, macOS system symlinks `/var`, `/tmp`, `/etc`, hard links (`nlink == 1`), and SQLite handle cleanup)
-- [ ] Regression tests added or updated (no real or literal synthetic credentials in source or fixtures)
-- [ ] Documentation updated where CLI behavior, exit codes, or threat model changed
+Review rubric: [REVIEW.md](REVIEW.md). Report security vulnerabilities privately per [SECURITY.md](SECURITY.md).

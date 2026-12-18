@@ -10,7 +10,7 @@ Thank you for your interest in contributing to `dot-harness`. Keep changes minim
 
 ## Local Development Workflow
 
-No `npm install` step is needed.
+No `npm install` step is needed. Run `npm run check:fast` for fast local/CI parity checks and see [REVIEW.md](REVIEW.md) for the PR review failure rubric.
 
 ### 1. Verify Runtime
 

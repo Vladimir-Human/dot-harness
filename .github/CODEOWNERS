@@ -1,0 +1,13 @@
+/.github/                      @Vladimir-Human
+/package.json                  @Vladimir-Human
+/tests/                        @Vladimir-Human
+/lib/paths.mjs                 @Vladimir-Human
+/lib/findings.mjs              @Vladimir-Human
+/lib/heal-v2.mjs               @Vladimir-Human
+/scripts/stage-dot-pack.mjs    @Vladimir-Human
+/scripts/dot-watch.mjs         @Vladimir-Human
+/scripts/dot-queue.mjs         @Vladimir-Human
+/scripts/triage-dot-output.mjs @Vladimir-Human
+/skills/dot-harness/SKILL.md   @Vladimir-Human
+/AGENTS.md                     @Vladimir-Human
+/REVIEW.md                     @Vladimir-Human

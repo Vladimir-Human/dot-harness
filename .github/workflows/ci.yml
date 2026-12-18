@@ -47,24 +47,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: Verify Node >= 24.15.0 and silent node:sqlite
+      - name: Run fast checks (Node >= 24.15.0, silent node:sqlite, zero-dep, bins, manifests, SKILL.md, LF fixtures, hygiene)
         shell: pwsh
-        run: |
-          $ver = (node -p "process.versions.node").Trim()
-          Write-Output "Detected Node.js v$ver"
-          $parts = $ver.Split('.')
-          $major = [int]$parts[0]
-          $minor = [int]$parts[1]
-          if ($major -lt 24 -or ($major -eq 24 -and $minor -lt 15)) {
-            throw "Node.js >= 24.15.0 required, detected v$ver"
-          }
-          $errFile = Join-Path $env:RUNNER_TEMP 'sqlite-stderr.txt'
-          node -e "import('node:sqlite').then((m) => { if (typeof m.DatabaseSync !== 'function') process.exit(1); })" 2> $errFile
-          if ($LASTEXITCODE -ne 0) { throw "node:sqlite import failed" }
-          $stderrText = (Get-Content -LiteralPath $errFile -Raw)
-          if ($stderrText -and $stderrText.Trim().Length -gt 0) {
-            throw "Unexpected stderr importing node:sqlite: $stderrText"
-          }
+        run: node tests/check-fast.mjs
 
       - name: Run unit and integration test suite (zero npm install)
         shell: pwsh
@@ -77,61 +62,6 @@ jobs:
       - name: Run offline roundtrip demo
         shell: pwsh
         run: node examples/offline-roundtrip/run-demo.mjs
-
-      - name: Validate SKILL.md frontmatter and plugin manifests
-        shell: pwsh
-        run: |
-          $manifestScript = @'
-          import assert from 'node:assert/strict';
-          import { readFileSync } from 'node:fs';
-          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-          assert.equal(pkg.name, '@vladimir-human/dot-harness');
-          assert.deepEqual(pkg.dependencies, {});
-          assert.deepEqual(
-            Object.keys(pkg.bin || {}).sort(),
-            ['dot-harness', 'dot-queue', 'dot-stage', 'dot-triage', 'dot-watch'],
-          );
-
-          const skill = readFileSync('skills/dot-harness/SKILL.md', 'utf8');
-          const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill);
-          assert.ok(fm, 'SKILL.md missing strict full-line YAML frontmatter delimiters');
-          const seenKeys = new Map();
-          for (const rawLine of fm[1].split(/\r?\n/)) {
-            if (!rawLine.trim()) continue;
-            const kv = /^([A-Za-z0-9_-]+):\s*(.+)$/.exec(rawLine);
-            assert.ok(kv, 'Invalid frontmatter mapping line: ' + rawLine);
-            assert.equal(seenKeys.has(kv[1]), false, 'Duplicate frontmatter key: ' + kv[1]);
-            seenKeys.set(kv[1], kv[2].trim());
-          }
-          assert.equal(seenKeys.get('name'), 'dot-harness', 'SKILL.md name must equal dot-harness');
-          const desc = seenKeys.get('description') || '';
-          assert.ok(desc.length > 10 && desc.length <= 1024, 'SKILL.md description invalid length');
-
-          // Enforce strict LF on distributed offline demo fixtures so smoke and quiz see identical bytes.
-          for (const fx of ['examples/offline-roundtrip/canned-report.md', 'examples/offline-roundtrip/canned-tampered.md']) {
-            assert.equal(readFileSync(fx).includes(0x0D), false, fx + ' must not contain CR bytes');
-          }
-
-          const directVersionManifests = [
-            'gemini-extension.json',
-            '.claude-plugin/plugin.json',
-            '.codex-plugin/plugin.json',
-            '.cursor-plugin/plugin.json',
-          ];
-          for (const m of directVersionManifests) {
-            const obj = JSON.parse(readFileSync(m, 'utf8'));
-            assert.equal(obj.name, 'dot-harness', m);
-            assert.equal(obj.version, pkg.version, m + ' missing or mismatched version');
-          }
-          const mkt = JSON.parse(readFileSync('.claude-plugin/marketplace.json', 'utf8'));
-          assert.equal(mkt.name, 'dot-harness', '.claude-plugin/marketplace.json');
-          assert.ok(Array.isArray(mkt.plugins) && mkt.plugins.length === 1, 'marketplace.json plugins invalid');
-          assert.equal(mkt.plugins[0].name, 'dot-harness', 'marketplace.json plugin name mismatch');
-          assert.equal(mkt.plugins[0].version, pkg.version, 'marketplace.json plugin version mismatch');
-          console.log('Manifests, fixtures & SKILL.md valid (version ' + pkg.version + ')');
-          '@
-          node --input-type=module -e $manifestScript
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clean tarball pack, allowlist check, and isolated offline roundtrip
         shell: pwsh
@@ -325,57 +255,3 @@ jobs:
             Pop-Location
             Remove-Item -LiteralPath $packTmp -Recurse -Force -ErrorAction SilentlyContinue
           }
-
-      - name: Hygiene and secret-literal gate
-        shell: pwsh
-        run: |
-          $hygieneScript = @'
-          import { readdirSync, readFileSync, statSync } from 'node:fs';
-          import path from 'node:path';
-          const secretRes = [
-            new RegExp(['AK', 'IA[0-9A-Z]{16}'].join('')),
-            new RegExp(['-----BEGIN [A-Z ]*PRI', 'VATE KEY-----'].join('')),
-            new RegExp(['\\bghp', '_[A-Za-z0-9]{36}\\b'].join('')),
-            new RegExp(['\\bgithub_pat', '_[A-Za-z0-9_]{20,}\\b'].join('')),
-            new RegExp(['\\bsk-proj', '-[A-Za-z0-9_-]{20,}\\b'].join('')),
-            new RegExp(['\\bAI', 'za[0-9A-Za-z_-]{35}\\b'].join('')),
-          ];
-          const personalHomeRe = /(?:^|[\s'"`(=])(?:[A-Za-z]:\\Users\\(?!u\\|you\\|yourname\\|user\\|runner\\|alice\\|bob\\)|\/Users\/(?!u\/|you\/|yourname\/|user\/|runner\/|alice\/|bob\/)|\/home\/(?!u\/|you\/|yourname\/|user\/|runner\/|alice\/|bob\/))[A-Za-z0-9._-]{2,}[\\/]/;
-          const hits = [];
-          let scanned = 0;
-          let excluded = 0;
-          const unexamined = [];
-          function walk(dir) {
-            for (const ent of readdirSync(dir, { withFileTypes: true })) {
-              if (ent.name === '.git' || ent.name === 'node_modules') { excluded += 1; continue; }
-              const full = path.join(dir, ent.name);
-              if (ent.isDirectory()) { walk(full); continue; }
-              if (/\.(png|jpg|jpeg|webp|ico)$/i.test(ent.name)) { excluded += 1; continue; }
-              const st = statSync(full);
-              if (st.size > 2 * 1024 * 1024) {
-                unexamined.push(full + ' (' + st.size + ' B)');
-                continue;
-              }
-              scanned += 1;
-              const txt = readFileSync(full, 'utf8');
-              if (personalHomeRe.test(txt)) {
-                hits.push(full + ': personal home path');
-              }
-              for (const re of secretRes) {
-                if (re.test(txt)) hits.push(full + ': literal secret pattern');
-              }
-            }
-          }
-          walk('.');
-          if (unexamined.length > 0) {
-            console.error('Unexamined oversized text files (>2 MiB): ' + unexamined.join(', '));
-            process.exit(1);
-          }
-          if (hits.length > 0) {
-            console.error(hits.join('\n'));
-            process.exit(1);
-          }
-          console.log('Hygiene gate PASSED (scanned=' + scanned + ', excluded=' + excluded + ', unexamined=0, bannedHits=0, secretPatternHits=0)');
-          '@
-          node --input-type=module -e $hygieneScript
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
