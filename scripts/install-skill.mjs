@@ -33,7 +33,7 @@ export const INSTALL_MARKER_FILENAME = '.dot-harness-install.json';
 export const INSTALL_PRODUCT_ID = '@vladimir-human/dot-harness';
 
 const REQUIRED_BIN_FILES = Object.freeze(['bin/dot-harness.mjs']);
-const REQUIRED_LIB_FILES = Object.freeze(['lib/findings.mjs', 'lib/node-version.mjs', 'lib/paths.mjs']);
+const REQUIRED_LIB_FILES = Object.freeze(['lib/findings.mjs', 'lib/heal-v2.mjs', 'lib/node-version.mjs', 'lib/paths.mjs']);
 const REQUIRED_SCRIPT_FILES = Object.freeze([
   'scripts/dot-queue.mjs',
   'scripts/dot-watch.mjs',

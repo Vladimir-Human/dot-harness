@@ -21,6 +21,7 @@ import {
   MODE_EFFORT_POLICY,
   VALID_MODES,
   estimateTokens,
+  extractContinuousDiffHunkViews,
   parseArgs as parseStageArgs,
   parseGitCatFileBatch,
   shardFiles,
@@ -668,7 +669,7 @@ test('non-destructive --clip handling, self-contained symlink invocation, oversi
   // Unified bin --version & install-skill --dry-run CLI smoke
   const verCli = spawnSync(process.execPath, [HARNESS_BIN, '--version'], { encoding: 'utf8', windowsHide: true });
   assert.equal(verCli.status, 0);
-  assert.match(verCli.stdout, /dot-harness 0\.1\.1/);
+  assert.match(verCli.stdout, /dot-harness 0\.2\.0/);
   const dryCli = spawnSync(
     process.execPath,
     [HARNESS_BIN, 'install-skill', '--dest', path.join(scratchRoot, 'cli-dry-dest'), '--dry-run', '--json'],
@@ -805,4 +806,351 @@ test('pub-w26 regressions: --root with --diff refusal, compact prompt --root/per
   assert.match(helpCli.stdout, /not created by standalone dot-stage/);
   assert.match(helpCli.stdout, /count must match actual staged slices/);
   assert.match(helpCli.stdout, /actual count bounded by staged files/);
+});
+
+test('DOT-01/DOT-07/SB-02 regressions: Witness Firewall repeat+in hex tail, local-disk concrete staged outDir paths, and heal-v2 explicit --expected-output', () => {
+  const repo = path.join(scratchRoot, 'dot01-07-repo');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  const cleanFile = path.join(repo, 'src', 'clean.mjs');
+  writeFileSync(cleanFile, 'export const clean = 42;\n', 'utf8');
+
+  // [DOT-01] SpecBank encoding:"repeat" with optional hex "in" tail: buf = pattern_hex.repeat(count) || hex(in).
+  const needlePath = path.join(scratchRoot, 'repeat-tail-witness.jsonl');
+  writeFileSync(
+    needlePath,
+    `${JSON.stringify({ id: 'H1', encoding: 'repeat', in: 'deadbeef', repeat: { pattern_hex: '4142', count: 5 } })}\n`,
+    'utf8',
+  );
+  const trueBuf = Buffer.concat([Buffer.alloc(10, Buffer.from('4142', 'hex')), Buffer.from('deadbeef', 'hex')]);
+  const trueSha = createHash('sha256').update(trueBuf).digest('hex');
+  const trueHex = trueBuf.toString('hex');
+  for (const [label, payload] of [
+    ['trueSha', `Leaked digest: ${trueSha}\n`],
+    ['trueHex', `Leaked hex: ${trueHex}\n`],
+  ]) {
+    const leakRepo = path.join(scratchRoot, `leak-${label}`);
+    mkdirSync(leakRepo, { recursive: true });
+    const leakFile = path.join(leakRepo, 'leak.txt');
+    writeFileSync(leakFile, payload, 'utf8');
+    assert.throws(
+      () => stageDotPack({
+        files: [leakFile],
+        root: leakRepo,
+        needleFiles: [needlePath],
+        out: path.join(scratchRoot, `out-leak-${label}`),
+      }),
+      (err) => err.exitCode === 2 && err.reason === 'witness-needle-detected',
+      `DOT-01: Witness Firewall must block ${label} of repeat+in tail`,
+    );
+    assert.equal(existsSync(path.join(scratchRoot, `out-leak-${label}`)), false, 'Refused staging must not create outDir');
+  }
+
+  // Empty pattern_hex with count > 0 must fail closed (matching SpecBank pilot.rs:334-342).
+  const badRepeatNeedle = path.join(scratchRoot, 'bad-repeat-empty-pat.jsonl');
+  writeFileSync(
+    badRepeatNeedle,
+    `${JSON.stringify({ id: 'H-BAD', encoding: 'repeat', in: 'deadbeef', repeat: { pattern_hex: '', count: 3 } })}\n`,
+    'utf8',
+  );
+  assert.throws(
+    () => stageDotPack({
+      files: [cleanFile],
+      root: repo,
+      needleFiles: [badRepeatNeedle],
+      out: path.join(scratchRoot, 'out-bad-repeat'),
+    }),
+    (err) => err.exitCode === 2 && err.reason === 'invalid-needle-record',
+  );
+
+  // count: 0 with non-empty hex "in" tail is valid and blocks the tail digest.
+  const zeroRepeatNeedle = path.join(scratchRoot, 'zero-repeat-tail.jsonl');
+  writeFileSync(
+    zeroRepeatNeedle,
+    `${JSON.stringify({ id: 'H-ZERO', encoding: 'repeat', in: 'cafebabe01020304', repeat: { pattern_hex: '41', count: 0 } })}\n`,
+    'utf8',
+  );
+  const tailOnlySha = createHash('sha256').update(Buffer.from('cafebabe01020304', 'hex')).digest('hex');
+  const tailLeakRepo = path.join(scratchRoot, 'leak-tail-only');
+  mkdirSync(tailLeakRepo, { recursive: true });
+  writeFileSync(path.join(tailLeakRepo, 'tail.txt'), `sha=${tailOnlySha}\n`, 'utf8');
+  assert.throws(
+    () => stageDotPack({
+      files: [path.join(tailLeakRepo, 'tail.txt')],
+      root: tailLeakRepo,
+      needleFiles: [zeroRepeatNeedle],
+      out: path.join(scratchRoot, 'out-leak-tail-only'),
+    }),
+    (err) => err.exitCode === 2 && err.reason === 'witness-needle-detected',
+  );
+
+  // [DOT-07] --delivery local-disk prompts (full AND compact) emit concrete staged outDir paths and zero "attached" prose.
+  const sink = path.join(scratchRoot, 'dot07-sink');
+  mkdirSync(sink, { recursive: true });
+  for (const compactPrompt of [false, true]) {
+    const stgDir = path.join(scratchRoot, `out-dot07-${compactPrompt ? 'compact' : 'full'}`);
+    const stg = stageDotPack({
+      files: [cleanFile],
+      root: repo,
+      mode: 'deep',
+      delivery: 'local-disk',
+      localOut: sink,
+      compactPrompt,
+      out: stgDir,
+    });
+    const promptTxt = readFileSync(stg.promptPath, 'utf8');
+    assert.ok(promptTxt.includes(stg.manifestPath), `Expected exact staged manifestPath in prompt (compact=${compactPrompt})`);
+    assert.ok(promptTxt.includes(stg.packPaths[0]), `Expected exact staged packPath in prompt (compact=${compactPrompt})`);
+    assert.doesNotMatch(promptTxt, /attached packs|attached staged|attached files|unattached/i);
+    if (compactPrompt) {
+      assert.ok(Buffer.byteLength(promptTxt, 'utf8') <= MAX_COMPACT_PROMPT_BYTES);
+    }
+  }
+
+  // [SB-02 + DOT-A-#17] --contract heal-v2 requires --needle-file AND under --delivery local-disk requires explicit --expected-output!
+  const healNeedleFile = path.join(scratchRoot, 'sb02-needles.jsonl');
+  writeFileSync(healNeedleFile, `${JSON.stringify({ id: 'SB02', encoding: 'utf8', in: 'sb02-hidden-witness-never-leak' })}\n`, 'utf8');
+
+  const a17Refused = runStage([
+    '--files', cleanFile,
+    '--root', repo,
+    '--contract', 'heal-v2',
+    '--delivery', 'local-disk',
+    '--local-out', sink,
+    '--expected-output', 'ru-price-normalizer__r1.md',
+    '--out', path.join(scratchRoot, 'out-a17-refused'),
+  ]);
+  assert.equal(a17Refused.status, 2, a17Refused.stdout + a17Refused.stderr);
+  assert.match(a17Refused.stderr, /missing-witness-needle-files/i);
+  assert.equal(existsSync(path.join(scratchRoot, 'out-a17-refused')), false);
+
+  const sb02Cli = runStage([
+    '--files', cleanFile,
+    '--root', repo,
+    '--contract', 'heal-v2',
+    '--needle-file', healNeedleFile,
+    '--delivery', 'local-disk',
+    '--local-out', sink,
+    '--out', path.join(scratchRoot, 'out-sb02-refused'),
+  ]);
+  assert.equal(sb02Cli.status, 1, sb02Cli.stdout + sb02Cli.stderr);
+  assert.match(sb02Cli.stderr, /--expected-output/i);
+  assert.equal(existsSync(path.join(scratchRoot, 'out-sb02-refused')), false);
+
+  const healOk = stageDotPack({
+    files: [cleanFile],
+    root: repo,
+    contract: 'heal-v2',
+    needleFiles: [healNeedleFile],
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['ru-price-normalizer__r1.md'],
+    out: path.join(scratchRoot, 'out-sb02-ok'),
+  });
+  const healPrompt = readFileSync(healOk.promptPath, 'utf8');
+  assert.match(healPrompt, /SPECBANK_CANDIDATE_BEGIN/);
+  assert.match(healPrompt, /Block 1 \(ALWAYS required\)/);
+  assert.deepEqual(healOk.manifest.delivery.expectedOutputs, ['ru-price-normalizer__r1.md']);
+  assert.equal(healOk.witnessFirewallReceipt.schemaVersion, 2);
+  assert.deepEqual(healOk.witnessFirewallReceipt.coveragePhases, ['raw-input', 'normalized-input', 'final-emitted']);
+});
+
+test('Wave-2 regressions (M2-S1-P1-08, P2-02, P2-03, P2-08): --root+--files+--diff mismatch refused, compact 4096B post-expansion gate, --requested-model, and EOF wording', () => {
+  const repo = path.join(scratchRoot, 'w2-stage-repo');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  const aFile = path.join(repo, 'src', 'a.mjs');
+  writeFileSync(aFile, 'export const v = 1;\n', 'utf8');
+  assert.equal(spawnSync('git', ['-C', repo, 'init'], { encoding: 'utf8', windowsHide: true }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repo, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'add', '.'], { encoding: 'utf8', windowsHide: true }).status, 0);
+  assert.equal(spawnSync('git', ['-C', repo, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '--no-gpg-sign', '-m', 'init'], { encoding: 'utf8', windowsHide: true }).status, 0);
+  writeFileSync(aFile, 'export const v = 2;\n', 'utf8');
+
+  // [M2-S1-P1-08] --root <subdir> + --files + --diff <repo> must fail closed (root differs from git toplevel).
+  const mismatchCli = runStage([
+    '--root', path.join(repo, 'src'),
+    '--files', aFile,
+    '--diff', repo,
+    '--out', path.join(scratchRoot, 'w2-root-diff-mismatch'),
+  ]);
+  assert.equal(mismatchCli.status, 1, mismatchCli.stdout + mismatchCli.stderr);
+  assert.match(mismatchCli.stderr, /--root does not scope --diff/i);
+  assert.equal(existsSync(path.join(scratchRoot, 'w2-root-diff-mismatch')), false);
+
+  // Matching --root <repo> + --files + --diff <repo> succeeds cleanly.
+  const matchCli = runStage([
+    '--root', repo,
+    '--files', aFile,
+    '--diff', repo,
+    '--out', path.join(scratchRoot, 'w2-root-diff-match'),
+  ]);
+  assert.equal(matchCli.status, 0, matchCli.stdout + matchCli.stderr);
+
+  // [M2-S1-P2-03 & M2-S1-P2-08] --requested-model persists in manifest and prompts; EOF wording permits optional single trailing LF.
+  const sink = path.join(scratchRoot, 'w2-stage-sink');
+  mkdirSync(sink, { recursive: true });
+  for (const compactPrompt of [false, true]) {
+    const res = stageDotPack({
+      files: [aFile],
+      root: repo,
+      mode: 'deep',
+      effort: 'max',
+      requestedModel: 'gpt-6.3-astra',
+      delivery: 'local-disk',
+      localOut: sink,
+      compactPrompt,
+      out: path.join(scratchRoot, `w2-model-${compactPrompt ? 'compact' : 'full'}`),
+    });
+    assert.equal(res.manifest.requestedModel, 'gpt-6.3-astra');
+    const txt = readFileSync(res.promptPath, 'utf8');
+    assert.match(txt, /gpt-6\.3-astra/);
+    assert.match(txt, /optional single trailing LF/i);
+  }
+  const defaultModelRes = stageDotPack({
+    files: [aFile],
+    root: repo,
+    mode: 'deep',
+    requestedModel: 'default',
+    out: path.join(scratchRoot, 'w2-model-default'),
+  });
+  assert.equal(defaultModelRes.manifest.requestedModel, undefined);
+
+  // [M2-S1-P2-02] Compact local-disk prompt enforces 4096 B ceiling AFTER concrete stageOutDir path expansion.
+  const longTask = 'Verify strict boundary checks across staged slices. '.repeat(68);
+  assert.throws(
+    () => stageDotPack({
+      files: [aFile],
+      root: repo,
+      mode: 'deep',
+      delivery: 'local-disk',
+      localOut: sink,
+      compactPrompt: true,
+      task: longTask,
+      out: path.join(scratchRoot, 'w2-long-out-dir-segment-for-compact-budget-overflow-test'),
+    }),
+    /Compact prompt exceeded 4096 UTF-8 byte/i,
+  );
+  assert.equal(existsSync(path.join(scratchRoot, 'w2-long-out-dir-segment-for-compact-budget-overflow-test')), false);
+});
+
+test('Wave-4 regressions (DOT-P0-1, DOT-A-#17, SB-P2-6, A-O-11): multiline Witness Firewall BEFORE line numbering, heal-v2 mandatory needles, malformed JSONL needle rejection, and non-empty compact slices_completed', () => {
+  const base = path.join(scratchRoot, 'w4-stage');
+  const repo = path.join(base, 'repo');
+  const sink = path.join(base, 'sink');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(sink, { recursive: true });
+
+  const multilineLf = 'W4_SECRET_LINE_ALPHA\nW4_SECRET_LINE_BETA';
+  const needlePath = path.join(base, 'w4-needles.jsonl');
+  writeFileSync(needlePath, `${JSON.stringify({ id: 'ML1', encoding: 'utf8', in: multilineLf })}\n`, 'utf8');
+
+  const lfFile = path.join(repo, 'src', 'leak_lf.c');
+  writeFileSync(lfFile, `const char *s = "${multilineLf}";\n`, 'utf8');
+  const outLf = path.join(base, 'out-lf');
+  assert.throws(
+    () => stageDotPack({
+      files: [lfFile],
+      root: repo,
+      contract: 'heal-v2',
+      needleFiles: [needlePath],
+      delivery: 'local-disk',
+      localOut: sink,
+      expectedOutputs: ['pilot__lf.md'],
+      out: outLf,
+    }),
+    (err) => err.reason === 'witness-needle-detected' && !String(err.message).includes('W4_SECRET_LINE_ALPHA'),
+  );
+  assert.equal(existsSync(outLf), false);
+
+  const crlfFile = path.join(repo, 'src', 'leak_crlf.c');
+  writeFileSync(crlfFile, 'const char *s = "W4_SECRET_LINE_ALPHA\r\nW4_SECRET_LINE_BETA";\r\n', 'utf8');
+  assert.throws(
+    () => stageDotPack({
+      files: [crlfFile],
+      root: repo,
+      contract: 'heal-v2',
+      needleFiles: [needlePath],
+      delivery: 'local-disk',
+      localOut: sink,
+      expectedOutputs: ['pilot__crlf.md'],
+      out: path.join(base, 'out-crlf'),
+    }),
+    (err) => err.reason === 'witness-needle-detected',
+  );
+
+  const badJsonNeedle = path.join(base, 'bad-json.jsonl');
+  writeFileSync(badJsonNeedle, '{"id":"BAD", broken_json\n', 'utf8');
+  const cleanSrc = path.join(repo, 'src', 'clean.c');
+  writeFileSync(cleanSrc, 'int ok(void) { return 42; }\n', 'utf8');
+  assert.throws(
+    () => stageDotPack({
+      files: [cleanSrc],
+      root: repo,
+      contract: 'heal-v2',
+      needleFiles: [badJsonNeedle],
+      delivery: 'local-disk',
+      localOut: sink,
+      expectedOutputs: ['pilot__badj.md'],
+      out: path.join(base, 'out-badj'),
+    }),
+    (err) => err.reason === 'invalid-needle-record',
+  );
+
+  const compactStg = stageDotPack({
+    files: [cleanSrc],
+    root: repo,
+    mode: 'deep',
+    delivery: 'local-disk',
+    localOut: sink,
+    compactPrompt: true,
+    out: path.join(base, 'out-compact-a11'),
+  });
+  const compactPromptText = readFileSync(compactStg.promptPath, 'utf8');
+  assert.match(compactPromptText, /execution_meta\.slices_completed:\s*\[<assigned-sliceId>\]/);
+  assert.doesNotMatch(compactPromptText, /slices_completed["']?:\s*\[\]/);
+});
+
+test('Wave-4b regressions (U-05 [P0], U-09): diff hunk scanner tracks @@ line counts across ---/+++ lines and policyBindingSha256 binds policy content', () => {
+  const base = path.join(scratchRoot, 'w4b-stage');
+  const repo = path.join(base, 'repo');
+  const sink = path.join(base, 'sink');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(sink, { recursive: true });
+
+  const trickyPatch = [
+    'diff --git a/src/doc.sql b/src/doc.sql',
+    '--- a/src/doc.sql',
+    '+++ b/src/doc.sql',
+    '@@ -1,4 +1,4 @@',
+    ' SELECT 1;',
+    '--- deleted SQL comment header',
+    '+++ added C++ prefix line',
+    '-SECRET_LINE_ONE',
+    '-SECRET_LINE_TWO',
+    '+NEW_LINE_ONE',
+    '+NEW_LINE_TWO',
+    ' SELECT 2;',
+  ].join('\n');
+  const views = extractContinuousDiffHunkViews(trickyPatch);
+  assert.ok(views.some((v) => v.includes('SECRET_LINE_ONE\nSECRET_LINE_TWO')));
+  assert.ok(views.some((v) => v.includes('NEW_LINE_ONE\nNEW_LINE_TWO')));
+  assert.throws(
+    () => extractContinuousDiffHunkViews('@@ -1,3 +1,1 @@\n only one line\n'),
+    (err) => err.reason === 'malformed-diff-hunk',
+  );
+
+  const cleanFile = path.join(repo, 'src', 'clean.c');
+  writeFileSync(cleanFile, 'int ok(void) { return 7; }\n', 'utf8');
+  const nfA = path.join(base, 'needles-a.jsonl');
+  const nfB = path.join(base, 'needles-b.jsonl');
+  writeFileSync(nfA, `${JSON.stringify({ id: 'NA', encoding: 'utf8', in: 'needle-alpha-11111111' })}\n`, 'utf8');
+  writeFileSync(nfB, `${JSON.stringify({ id: 'NB', encoding: 'utf8', in: 'needle-bravo-22222222' })}\n`, 'utf8');
+
+  const stgA = stageDotPack({
+    files: [cleanFile], root: repo, contract: 'heal-v2', needleFiles: [nfA], denyGlobs: ['**/secret-a/**'],
+    delivery: 'local-disk', localOut: sink, expectedOutputs: ['pilot__a.md'], out: path.join(base, 'out-u09-a'),
+  });
+  const stgB = stageDotPack({
+    files: [cleanFile], root: repo, contract: 'heal-v2', needleFiles: [nfB], denyGlobs: ['**/secret-a/**'],
+    delivery: 'local-disk', localOut: sink, expectedOutputs: ['pilot__b.md'], out: path.join(base, 'out-u09-b'),
+  });
+  assert.notEqual(stgA.witnessFirewallReceipt.policyBindingSha256, stgB.witnessFirewallReceipt.policyBindingSha256);
 });

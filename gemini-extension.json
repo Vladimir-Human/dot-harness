@@ -1,5 +1,5 @@
 {
   "name": "dot-harness",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Zero-dependency Node 24 CLI and Agent Skill for secret-scrubbed code-pack staging, SQLite WAL queueing, local arrival watching, and citation verification."
 }

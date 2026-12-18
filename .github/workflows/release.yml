@@ -123,7 +123,7 @@ jobs:
             const allowedExact = new Set([
               "package.json", "LICENSE", "SECURITY.md", "README.md", "README.ru.md",
               "CHANGELOG.md", "ROADMAP.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md",
-              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/node-version.mjs", "lib/paths.mjs",
+              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/heal-v2.mjs", "lib/node-version.mjs", "lib/paths.mjs",
               "scripts/dot-queue.mjs", "scripts/dot-watch.mjs", "scripts/install-skill.mjs",
               "scripts/stage-dot-pack.mjs", "scripts/triage-dot-output.mjs",
               "skills/dot-harness/SKILL.md", "examples/catch.mjs",
@@ -132,7 +132,7 @@ jobs:
             ]);
             const required = [
               "package.json", "LICENSE", "SECURITY.md", "README.md", "CHANGELOG.md",
-              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/node-version.mjs", "lib/paths.mjs",
+              "bin/dot-harness.mjs", "lib/findings.mjs", "lib/heal-v2.mjs", "lib/node-version.mjs", "lib/paths.mjs",
               "scripts/dot-queue.mjs", "scripts/dot-watch.mjs", "scripts/install-skill.mjs",
               "scripts/stage-dot-pack.mjs", "scripts/triage-dot-output.mjs",
               "skills/dot-harness/SKILL.md", "examples/catch.mjs",
@@ -152,7 +152,7 @@ jobs:
           # Stage standalone skill ZIP from an explicit reviewed inventory (with ZIP-scoped package.json omitting repo-only scripts).
           cp skills/dot-harness/SKILL.md "${SKILL_STAGE}/dot-harness/SKILL.md"
           cp bin/dot-harness.mjs "${SKILL_STAGE}/dot-harness/bin/dot-harness.mjs"
-          cp lib/findings.mjs lib/node-version.mjs lib/paths.mjs "${SKILL_STAGE}/dot-harness/lib/"
+          cp lib/findings.mjs lib/heal-v2.mjs lib/node-version.mjs lib/paths.mjs "${SKILL_STAGE}/dot-harness/lib/"
           cp scripts/dot-queue.mjs scripts/dot-watch.mjs scripts/install-skill.mjs scripts/stage-dot-pack.mjs scripts/triage-dot-output.mjs "${SKILL_STAGE}/dot-harness/scripts/"
           cp LICENSE "${SKILL_STAGE}/dot-harness/LICENSE"
           if [ -f docs/protocol.md ]; then
@@ -194,6 +194,7 @@ jobs:
               "dot-harness/SKILL.md",
               "dot-harness/bin/dot-harness.mjs",
               "dot-harness/lib/findings.mjs",
+              "dot-harness/lib/heal-v2.mjs",
               "dot-harness/lib/node-version.mjs",
               "dot-harness/lib/paths.mjs",
               "dot-harness/package.json",

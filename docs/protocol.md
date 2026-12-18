@@ -1,6 +1,6 @@
-# dot-harness Review Protocol (v0.1.1)
+# dot-harness Review Protocol (v0.2.0)
 
-This specification defines the on-disk artifacts, disjoint directory zones, Witness Firewall rules, SQLite WAL queue state machine, local arrival watcher, and report contract schemas implemented by `@vladimir-human/dot-harness` `0.1.1`.
+This specification defines the on-disk artifacts, disjoint directory zones, Witness Firewall rules, SQLite WAL queue state machine, local arrival watcher, and report contract schemas implemented by `@vladimir-human/dot-harness` `0.2.0`.
 
 A manual single-report review can skip `dot-queue` and `dot-watch` and go straight from `dot-stage` to `dot-triage`. Skipping those stages trades away queue idempotency, `UNKNOWN_DELIVERY` tracking, and settled verified-copy publication.
 
@@ -169,7 +169,7 @@ These four controls are distinct:
 When preparing blind reviews or repairs where hidden test suites or expected answers must never reach the reviewer, three cumulative controls apply:
 
 1. **Unskippable path deny globs (`dot-stage --deny-glob <csv>`):** Any matched source path fails closed with exit `2` (`--skip-excluded` cannot bypass `--deny-glob`).
-2. **Post-pack byte scan & bound receipt (`dot-stage --needle-file <path>`):** `dot-stage` reads UTF-8 JSONL needle definitions (`encoding: "hex"` with `in`/`input_hex`, `encoding: "repeat"` with `pattern_hex`/`pattern` + `count`, or `input_utf8`/`utf8`/`in`/`input_hex`/`hex`/`repeat`/raw string lines; per-file cap `16 MiB`, per-record repeat cap `1,048,576`, and aggregate decoded-byte ceiling `32 MiB` / `33,554,432` bytes summed across all supplied `--needle-file` inputs before derived hex/SHA-256 expansion; empty needle files fail closed with `empty-needle-file`). It expands raw bytes, JSON-escaped forms, hex encodings, and SHA-256 hashes, and scans 100% of final `pack-*.txt`, `manifest.json`, and `prompt-*.md` bytes before creating `--out`. Any match exits `2` with **zero echo** of the needle file, index, or matched text. Only when `--needle-file` is supplied and passes cleanly does `dot-stage` write `witness-receipt.json`:
+2. **Pre-line-numbering & post-pack byte scan + bound receipt (`dot-stage --needle-file <path>`):** `dot-stage` reads UTF-8 JSONL needle definitions (rejecting malformed JSONL lines fail-closed; `encoding: "hex"` with `in`/`input_hex`, `encoding: "repeat"` with `pattern_hex`/`pattern` + `count`, or `input_utf8`/`utf8`/`in`/`input_hex`/`hex`/`repeat`/raw string lines; per-file cap `16 MiB`, per-record repeat cap `1,048,576`, and aggregate decoded-byte ceiling `32 MiB` / `33,554,432` bytes summed across all supplied `--needle-file` inputs before derived hex/SHA-256 expansion; empty needle files fail closed with `empty-needle-file`). It expands raw bytes, JSON-escaped forms, hex encodings, and SHA-256 hashes, scans raw source buffers **before** line-number prefix insertion (tracking unified diff `@@` hunk line counts so literal `---`/`+++` lines inside active hunks cannot spoof file paths), and re-scans 100% of final `pack-*.txt`, `manifest.json`, and `prompt-*.md` bytes before creating `--out`. `--contract heal-v2` always requires `--needle-file` (plus explicit `--expected-output` under `--delivery local-disk`). Any match exits `2` with **zero echo** of the needle file, index, or matched text. Only when `--needle-file` is supplied and passes cleanly does `dot-stage` write `witness-receipt.json` (including `policyBindingSha256` binding policy content):
 
 ```json
 {
@@ -184,7 +184,7 @@ When preparing blind reviews or repairs where hidden test suites or expected ans
 
    `scannedArtifactsSha256` is computed deterministically as `sha256(UTF-8(JSON.stringify(scannedArtifacts.map(a => [a.label, sha256(a.buf)]))))` over `[pack-1.txt, ..., pack-N.txt, manifest.json, prompt-<mode>.md]` in that exact order (`scripts/stage-dot-pack.mjs`).
 
-3. **Queue admission, staging, and send-permission gate (`dot-queue`):** For protected repair jobs (`tier: 0`, `contract: "heal-v2"`), `dot-queue enqueue` refuses a bare `witness_firewall_verified: true` boolean and requires a manifest-bound `witnessFirewallReceipt`. At `dot-queue stage`, those jobs require policy `--needle-file` configured at `init`; `dot-queue` invokes `dot-stage` internally and verifies that the fresh receipt has `verified === true` and matches `staged.manifestSha256` before committing `SEALED` (and checks that binding whenever policy `needleFiles` produce a receipt). At `dot-queue permit`, those attempts re-validate stored `witness_receipt_json` against `attempts.manifest_sha256` before granting `SEND_INTENT` (exit `2` on any missing or mismatched receipt).
+3. **Queue admission, staging, and send-permission gate (`dot-queue`):** For repair jobs (`contract: "heal-v2"`, enforced across all tiers), `dot-queue enqueue` refuses a bare `witness_firewall_verified: true` boolean and requires a manifest-bound `witnessFirewallReceipt`. At `dot-queue stage` (optionally exporting packs to a clean disjoint `--stage-dir`), those jobs require policy `--needle-file` configured at `init`; `dot-queue` invokes `dot-stage` internally and verifies that the fresh receipt has `verified === true` and matches `staged.manifestSha256` before committing `SEALED` (and checks that binding whenever policy `needleFiles` produce a receipt). At `dot-queue permit`, those attempts re-validate stored `witness_receipt_json` against `attempts.manifest_sha256` and enforce width-aware in-flight capacity before granting `SEND_INTENT` (exit `2` on any missing or mismatched receipt). Stale pre-send `RESERVED`/`SEALED` attempts auto-expire cleanly without mutating `SEND_INTENT`, `ACCEPTED`, or `UNKNOWN_DELIVERY` attempts.
 
 ---
 
@@ -280,10 +280,10 @@ Minimal standard job vs protected repair job:
 
 ### Publication and bounded revocation window
 
-- `--verified-dir` and `--receipt-dir` must be mutually disjoint from each other, from `--report-dir`, and from `--root`. Receipt-only publication (`--receipt-dir` without `--verified-dir`) is permitted and writes JSON receipts without copying report files.
+- `--verified-dir` and `--receipt-dir` must be mutually disjoint from each other, from `--report-dir`, from `--manifest`'s directory, and from `--root`. `--verified-dir` publish mode **requires** `--receipt-dir` so `dot-watch` can hold an exclusive `.watch.lock` lease (`WATCH_BUSY` exit `6` on active contention, dead-PID reclaim, crash-restart adoption or `RECONCILE_REQUIRED` failure on mismatch/orphans) and emit `batch-receipt.json`. Receipt-only publication (`--receipt-dir` without `--verified-dir`) is permitted and writes JSON receipts without copying report files.
 - `--once` runs a single non-publishing inspection pass (exits `0`, `2`, `3`, or `4`) and never publishes verified copies or receipts from one unsettled observation.
-- Once a slice settles and passes per-slice hygiene, contract, and citation checks, publish mode writes the already-validated in-memory buffer into `--verified-dir` (if requested) using exclusive create (`flag: 'wx'`, POSIX `0700`/`0600`) and atomically writes `slice-<file>.json` into `--receipt-dir` (if requested). If receipt commit fails after a newly created verified copy, that newly created copy is unlinked immediately.
-- When every expected slice has settled, `dot-watch` runs a final cross-file batch triage and re-checks `(dev, ino, size, sha256)` for every slice. **Revocation window:** On a change detected between settlement and final batch verification (or on a batch-level failure such as a cross-file SHA conflict), `dot-watch` revokes any verified copy written by that attempt (if `--verified-dir` was set), records `REVOKED_MUTATED` (or batch failure), and exits `2`. Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status — always consume the verified snapshot in `--verified-dir`, never the mutable sink.
+- Any unexpected stray file inside `--report-dir` outside `manifest.delivery.expectedOutputs[]` fails closed with `UNEXPECTED_SINK_ENTRY` (exit `2`) across wait, `--once`, and timeout paths. Opt-in `--wait-all` defers non-security slice citation/contract failures until remaining slices arrive or time out (still exiting `2`).
+- Slices settle in memory until every expected slice passes per-slice hygiene, contract, and citation checks; only after the final cross-file batch triage and `(dev, ino, size, sha256)` re-check pass does publish mode write exclusive copies into `--verified-dir` (`flag: 'wx'`, POSIX `0700`/`0600`) and atomic per-slice + `batch-receipt.json` files into `--receipt-dir`. **Revocation window:** On a change detected between settlement and final batch verification (or on a batch-level failure such as a cross-file SHA conflict), `dot-watch` revokes any verified copy written by that attempt (if `--verified-dir` was set), records `REVOKED_MUTATED` (or batch failure), and exits `2`. Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status — always consume the verified snapshot in `--verified-dir`, never the mutable sink.
 
 ---
 
@@ -364,12 +364,13 @@ Requires standalone trailing `<!-- END_OF_REPORT -->` plus both `checked:` and `
   ```
 - **Minimal rejected `design-md`:** Omitting `not checked:` (or omitting `<!-- END_OF_REPORT -->`) fails with `missing-checked-header` (or `missing-end-marker`), exit `2` under `--strict`.
 
-### 6.3 `heal-v2` (`<= 1 MiB`)
+### 6.3 `heal-v2` (`<= 1 MiB`, canonical `lib/heal-v2.mjs`)
 
-Requires standalone trailing `<!-- END_OF_REPORT -->` and either an `UNSAT` / `SPEC_CONFLICT` declaration or **exactly one** valid fenced `json` block and **exactly one** non-empty fenced `c` block (`citationCheck: "envelope-only"`).
+Parsed canonically by `lib/heal-v2.mjs` (`parseHealV2Reply`). Requires strict UTF-8 (no BOM, no NUL, strict LF-only), `<= 1 MiB`, at most 5 leading prose lines before Block 1, zero stray text afterward, standalone trailing `<!-- END_OF_REPORT -->`, and **exactly two** triple-backtick fenced blocks:
 
-- **Minimal accepted `heal-v2`:** One `` ```json `` metadata block + one non-empty `` ```c `` implementation block + trailing `<!-- END_OF_REPORT -->`.
-- **Minimal rejected `heal-v2`:** Two `` ```c `` blocks, invalid JSON in the `` ```json `` block, or size `> 1 MiB` fails with `heal-contract-invalid` or `oversized-report` (exit `2`).
+- **Block 1 (`json`):** Strict bounded-depth JSON with zero duplicate keys at any nesting depth containing only `{ binding, root_cause? }`, where `binding` carries exact `spec_sha256`, `abi_h_sha256`, `base_gen` (decimal `u64`), `base_bank` (`"A"` | `"B"`), `base_wasm_sha256`, `base_source_sha256`, `attempt`, and `max_attempts`.
+- **Block 2 (mutually exclusive):** Either a `c` block containing exactly one `/* SPECBANK_CANDIDATE_BEGIN */` and one `/* SPECBANK_CANDIDATE_END */` with non-empty candidate code (requiring non-empty `file:line` citations in `root_cause`), or a negative `UNSAT` / `SPEC_CONFLICT` block with non-empty rationale (`citationCheck: "envelope-only"`).
+- **Rejected layouts:** Tilde/4-backtick/indented fences, duplicate JSON keys, missing/malformed `binding`, missing candidate markers, bare single-block `UNSAT`, `> 5` prose lines, CRLF/BOM/NUL, or size `> 1 MiB` fail closed with `heal-contract-invalid` or `oversized-report` (exit `2`).
 
 ### 6.4 Unresolved (`UNSAT` / `SPEC_CONFLICT`) grammar & mutually exclusive disposition order
 
@@ -407,4 +408,4 @@ When `--root <dir>` is passed, live-tree drift is checked **after** validating c
 | `3` | `watch`, `triage` | Pure workspace drift only (`DRIFT_ONLY`) when `--separate-drift` + `--root` are passed. | Compare findings against current files or re-stage a fresh snapshot. |
 | `4` | `watch` | Missing/partial slices under `--once`, or watcher soft timeout (`--timeout-sec`). | Inspect outstanding outputs; do not mark batch complete. |
 | `5` | `queue` | `UNKNOWN_DELIVERY` on `permit` or `receipt --event unknown_delivery`. | Reconcile original handoff first; never auto-resend. |
-| `6` | `queue` | `HOLD` on `pop-burst` (paused, empty, backpressure, busy slot, or `requiredWidth` unmet). | Check `dot-queue status` and wait for capacity or resume. |
+| `6` | `queue`, `watch` | `HOLD` on `pop-burst` (paused, empty, backpressure, busy slot, or `requiredWidth` unmet), or `WATCH_BUSY` when another process holds `.watch.lock` in `--receipt-dir`. | Check `dot-queue status` or active `.watch.lock` holder and wait for capacity or resume. |

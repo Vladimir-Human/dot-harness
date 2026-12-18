@@ -481,6 +481,99 @@ test('validates design-md manifest anchors vs envelope-only, inherits manifest.c
   assert.ok(competingRes.contractErrors.some((e) => e.reason === 'malformed-findings-json'));
 });
 
+test('INT-01/INT-02 heal-v2 alignment: SpecBank 2-block UNSAT/SPEC_CONFLICT + candidate markers pass, while bare UNSAT, c99/jsonc, tilde/4-backtick fences, and >5 prose lines fail', () => {
+  const repo = path.join(scratchRoot, 'heal-v2-repo');
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(path.join(repo, 'slot.c'), '#include "slot_abi.h"\n', 'utf8');
+  const sink = path.join(scratchRoot, 'heal-v2-sink');
+  mkdirSync(sink, { recursive: true });
+  const needleFile = path.join(scratchRoot, 'heal-v2-needles.jsonl');
+  writeFileSync(needleFile, `${JSON.stringify({ id: 'H1', encoding: 'utf8', in: 'hidden-heal-v2-needle-never-leak' })}\n`, 'utf8');
+  const staged = stageDotPack({
+    files: [path.join(repo, 'slot.c')],
+    root: repo,
+    contract: 'heal-v2',
+    needleFiles: [needleFile],
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['ru-price-normalizer__r1.md'],
+    out: path.join(scratchRoot, 'heal-v2-stage'),
+  });
+
+  const validBinding = {
+    spec_sha256: 'a'.repeat(64),
+    abi_h_sha256: 'b'.repeat(64),
+    base_gen: 1,
+    base_bank: 'A',
+    base_wasm_sha256: 'c'.repeat(64),
+    base_source_sha256: 'd'.repeat(64),
+    attempt: 1,
+    max_attempts: 3,
+  };
+  const bindingBlock = `\`\`\`json\n${JSON.stringify({ binding: validBinding, root_cause: ['active_slot.c:1: bug'] })}\n\`\`\``;
+
+  // 1. Valid SpecBank candidate (```json + ```c with SPECBANK_CANDIDATE_BEGIN/END) passes single-file & batch!
+  const validCandidate = [
+    'checked: SPEC.md',
+    'not checked: hidden',
+    '',
+    bindingBlock,
+    '',
+    '```c',
+    '/* SPECBANK_CANDIDATE_BEGIN */',
+    '#include "slot_abi.h"',
+    '/* SPECBANK_CANDIDATE_END */',
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const candRes = triageDotOutput({ reportText: validCandidate, manifest: staged.manifest, contract: 'heal-v2' });
+  assert.equal(candRes.ok, true, JSON.stringify(candRes));
+  assert.equal(candRes.deliveryOk, true);
+  assert.equal(candRes.taskDisposition, 'RESOLVED');
+
+  // 2. SpecBank exact templates/prompt-doctor.md UNSAT (untagged ```), ```text UNSAT, and tagged ```UNSAT / ```SPEC_CONFLICT WITH Block 1 ```json ALL pass deliveryOk=true!
+  for (const [label, b2] of [
+    ['untagged-UNSAT', '```\nUNSAT\nClause 6.1 unreachable\n```'],
+    ['text-UNSAT', '```text\nUNSAT\nClause 6.1 unreachable\n```'],
+    ['tagged-UNSAT', '```UNSAT\nClause 6.1 unreachable\n```'],
+    ['tagged-SPEC_CONFLICT', '```SPEC_CONFLICT\nClause A vs B\n```'],
+  ]) {
+    const rep = `checked: SPEC.md\nnot checked: hidden\n\n${bindingBlock}\n\n${b2}\n${END_OF_REPORT_MARKER}\n`;
+    const singleRes = triageDotOutput({ reportText: rep, manifest: staged.manifest, contract: 'heal-v2' });
+    assert.equal(singleRes.deliveryOk, true, `${label} single deliveryOk: ${JSON.stringify(singleRes)}`);
+    assert.equal(singleRes.taskDisposition, 'UNSAT_OR_CONFLICT', label);
+    assert.equal(singleRes.hasUnsatOrConflict, true, label);
+    assert.deepEqual(singleRes.contractErrors, [], label);
+
+    writeFileSync(path.join(sink, 'ru-price-normalizer__r1.md'), rep, 'utf8');
+    const dirRes = triageDotReportDir({ reportDir: sink, manifest: staged.manifest, contract: 'heal-v2' });
+    assert.equal(dirRes.deliveryOk, true, `${label} batch deliveryOk: ${JSON.stringify(dirRes)}`);
+    assert.equal(dirRes.taskDisposition, 'UNSAT_OR_CONFLICT', label);
+    assert.equal(dirRes.hasUnsatOrConflict, true, label);
+  }
+
+  // 3. Invalid heal-v2 layouts MUST fail closed with heal-contract-invalid!
+  const invalidCases = [
+    ['bare-UNSAT-no-json', `checked: SPEC.md\nnot checked: hidden\n\`\`\`UNSAT\nNo binding block\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['jsonc-tag', `checked: SPEC.md\n\`\`\`jsonc\n{"binding":{}}\n\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['c99-tag', `checked: SPEC.md\n${bindingBlock}\n\`\`\`c99\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['h-tag', `checked: SPEC.md\n${bindingBlock}\n\`\`\`h\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['tilde-fence', `checked: SPEC.md\n~~~json\n{"binding":{}}\n~~~\n~~~c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n~~~\n${END_OF_REPORT_MARKER}\n`],
+    ['four-backtick-fence', `checked: SPEC.md\n\`\`\`\`json\n{"binding":{}}\n\`\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['missing-candidate-markers', `checked: SPEC.md\n${bindingBlock}\n\`\`\`c\nint x = 1;\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['too-many-prose-lines', `l1\nl2\nl3\nl4\nl5\nl6\n${bindingBlock}\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+    ['stray-between-blocks', `checked: SPEC.md\n${bindingBlock}\nstray prose\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`],
+  ];
+  for (const [label, badRep] of invalidCases) {
+    const res = triageDotOutput({ reportText: badRep, manifest: staged.manifest, contract: 'heal-v2' });
+    assert.equal(res.deliveryOk, false, `Expected deliveryOk=false for ${label}`);
+    assert.ok(
+      res.contractErrors.some((e) => e.reason === 'heal-contract-invalid'),
+      `Expected heal-contract-invalid for ${label}, got ${JSON.stringify(res.contractErrors)}`,
+    );
+  }
+});
+
 test('examples/catch.mjs replays deterministically from unrelated CWD with redirected stdin and never mutates fixtures', () => {
   const catchScript = path.join(REPO_ROOT, 'examples', 'catch.mjs');
   const fixtureDir = path.join(REPO_ROOT, 'examples', 'offline-roundtrip');
@@ -514,5 +607,225 @@ test('examples/catch.mjs replays deterministically from unrelated CWD with redir
     }
     const digestAfterRun = fixtureFiles.map((f) => createHash('sha256').update(readFileSync(f)).digest('hex'));
     assert.deepEqual(digestAfterRun, digestBefore, `examples/catch.mjs mutated bundled fixtures (${args.join(' ')})`);
+  }
+});
+
+test('Wave-2 regressions (M2-S1-P1-12, M2-S1-P2-07): per-slice citation ownership rejects cross-slice citations, and --strict-schema enforces full audit-findings-v2 contract', () => {
+  const repo = path.join(scratchRoot, 'w2-triage-repo');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  writeFileSync(path.join(repo, 'src', 'one.mjs'), 'export const one = 1;\nexport const two = 2;\n', 'utf8');
+  writeFileSync(path.join(repo, 'src', 'two.mjs'), 'export const three = 3;\nexport const four = 4;\n', 'utf8');
+
+  const sink = path.join(scratchRoot, 'w2-triage-sink');
+  mkdirSync(sink, { recursive: true });
+  const staged = stageDotPack({
+    files: [path.join(repo, 'src', 'one.mjs'), path.join(repo, 'src', 'two.mjs')],
+    root: repo,
+    mode: 'sharded',
+    slices: 2,
+    sliceFileAssignments: [['src/one.mjs'], ['src/two.mjs']],
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['slice-1.md', 'slice-2.md'],
+    out: path.join(scratchRoot, 'w2-triage-stage'),
+  });
+  const mOne = staged.manifest.files.find((f) => f.rel === 'src/one.mjs');
+  const mTwo = staged.manifest.files.find((f) => f.rel === 'src/two.mjs');
+  assert.ok(mOne && mTwo);
+
+  // [M2-S1-P1-12] slice-1.md citing a valid file+SHA belonging exclusively to slice-2 MUST fail with out-of-slice-citation!
+  const crossSink = path.join(scratchRoot, 'w2-cross-slice-sink');
+  mkdirSync(crossSink, { recursive: true });
+  const crossSlice1 = [
+    'checked: src/one.mjs',
+    'not checked: none',
+    '```json',
+    JSON.stringify({
+      findings: [{
+        priority: 'P1',
+        category: 'correctness',
+        confidence: 90,
+        title: 'Cross-slice leak',
+        file: mTwo.rel,
+        lines: '1-2',
+        sha256: mTwo.sha256Short,
+        scenario: 'slice-1 cites slice-2 file',
+        evidence: 'line 1',
+        fix: 'stay in slice',
+      }],
+      execution_meta: { slices_completed: [1] },
+    }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const ownSlice2 = [
+    'checked: src/two.mjs',
+    'not checked: none',
+    '```json',
+    JSON.stringify({
+      findings: [{
+        priority: 'P2',
+        category: 'correctness',
+        confidence: 90,
+        title: 'Own slice finding',
+        file: mTwo.rel,
+        lines: '1-2',
+        sha256: mTwo.sha256Short,
+        scenario: 'slice-2 cites own file',
+        evidence: 'line 1',
+        fix: 'ok',
+      }],
+      execution_meta: { slices_completed: [2] },
+    }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  writeFileSync(path.join(crossSink, 'slice-1.md'), crossSlice1, 'utf8');
+  writeFileSync(path.join(crossSink, 'slice-2.md'), ownSlice2, 'utf8');
+
+  const crossRes = triageDotReportDir({ reportDir: crossSink, manifest: staged.manifest, rootDir: repo });
+  assert.equal(crossRes.ok, false, 'Cross-slice citation must fail batch triage');
+  assert.ok(
+    crossRes.unverifiedOrOutOfRange.some((u) => u.reason === 'out-of-slice-citation' && u.file === 'src/two.mjs'),
+    `Expected out-of-slice-citation, got ${JSON.stringify(crossRes.unverifiedOrOutOfRange)}`,
+  );
+
+  // Fixing slice-1 to cite its own file passes both normal and --strict-schema!
+  const ownSlice1 = [
+    'checked: src/one.mjs',
+    'not checked: none',
+    '```json',
+    JSON.stringify({
+      findings: [{
+        priority: 'P2',
+        category: 'correctness',
+        confidence: 90,
+        title: 'Own slice 1 finding',
+        file: mOne.rel,
+        lines: '1-2',
+        sha256: mOne.sha256Short,
+        scenario: 'slice-1 cites own file',
+        evidence: 'line 1',
+        fix: 'ok',
+      }],
+      execution_meta: { slices_completed: [1] },
+    }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  writeFileSync(path.join(crossSink, 'slice-1.md'), ownSlice1, 'utf8');
+  const ownRes = triageDotReportDir({ reportDir: crossSink, manifest: staged.manifest, rootDir: repo, strictSchema: true });
+  assert.equal(ownRes.ok, true, JSON.stringify(ownRes));
+
+  // [M2-S1-P2-07 + DOT-P1-4] --strict-schema rejects prose-only, missing checked:/not checked:, and missing slices_completed; sharded single-file requires slice mapping!
+  const proseOnly = `checked: ${mOne.rel}\nnot checked: none\nSee \`${mOne.rel}:1\` (sha256=${mOne.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  assert.equal(
+    triageDotOutput({ reportText: proseOnly, reportFileName: 'slice-1.md', manifest: staged.manifest }).ok,
+    true,
+    'Default mode preserves legacy prose compatibility when mapped to its slice',
+  );
+  const unmappedRes = triageDotOutput({ reportText: proseOnly, manifest: staged.manifest });
+  assert.equal(unmappedRes.ok, false);
+  assert.ok(unmappedRes.contractErrors.some((e) => e.reason === 'unmapped-slice-output'));
+
+  const strictProse = triageDotOutput({ reportText: proseOnly, reportFileName: 'slice-1.md', manifest: staged.manifest, strictSchema: true });
+  assert.equal(strictProse.ok, false);
+  assert.ok(strictProse.contractErrors.some((e) => e.reason === 'missing-structured-findings'));
+  assert.ok(strictProse.contractErrors.some((e) => e.reason === 'missing-slices-completed'));
+
+  const missingHeaders = [
+    '```json',
+    JSON.stringify({
+      findings: [{
+        priority: 'P2',
+        category: 'correctness',
+        confidence: 90,
+        title: 'Missing checked header',
+        file: mOne.rel,
+        lines: '1-2',
+        sha256: mOne.sha256Short,
+        scenario: 'no headers',
+        evidence: 'line 1',
+        fix: 'add headers',
+      }],
+      execution_meta: { slices_completed: [1] },
+    }),
+    '```',
+    END_OF_REPORT_MARKER,
+  ].join('\n') + '\n';
+  const strictNoHdr = triageDotOutput({ reportText: missingHeaders, reportFileName: 'slice-1.md', manifest: staged.manifest, strictSchema: true });
+  assert.equal(strictNoHdr.ok, false);
+  assert.ok(strictNoHdr.contractErrors.some((e) => e.reason === 'missing-checked-header'));
+
+  // CLI --strict-schema exits 2 on prose-only report!
+  const prosePath = path.join(scratchRoot, 'w2-prose.md');
+  writeFileSync(prosePath, proseOnly, 'utf8');
+  const cliStrictSchema = runTriage(['--report', prosePath, '--slice', '1', '--manifest', staged.manifestPath, '--strict', '--strict-schema', '--json']);
+  assert.equal(cliStrictSchema.status, 2, cliStrictSchema.stdout + cliStrictSchema.stderr);
+  assert.ok(JSON.parse(cliStrictSchema.stdout).hardFailures.some((e) => e.reason === 'missing-structured-findings'));
+});
+
+test('Wave-4 regressions (DOT-P1-4, DOT-P1-5, A-#10): single-file allowedSliceFiles, canonical heal-v2 grammar & u64 precision, and strict-schema unfenced/1-slice/opening-header enforcement', async () => {
+  const { parseHealV2Reply } = await import('../lib/heal-v2.mjs');
+
+  const repo = path.join(scratchRoot, 'w4-triage-repo');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\nexport const b = 2;\n', 'utf8');
+  writeFileSync(path.join(repo, 'src', 'b.mjs'), 'export const c = 3;\nexport const d = 4;\n', 'utf8');
+  const sink = path.join(scratchRoot, 'w4-triage-sink');
+  mkdirSync(sink, { recursive: true });
+
+  const sharded = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs'), path.join(repo, 'src', 'b.mjs')],
+    root: repo,
+    mode: 'sharded',
+    slices: 2,
+    sliceFileAssignments: [['src/a.mjs'], ['src/b.mjs']],
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['slice-1.md', 'slice-2.md'],
+    out: path.join(scratchRoot, 'w4-sharded-stage'),
+  });
+  const mB = sharded.manifest.files.find((f) => f.rel === 'src/b.mjs');
+  const crossSingle = `checked: src/a.mjs\nnot checked: none\nSee \`${mB.rel}:1\` (sha256=${mB.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const crossSinglePath = path.join(sink, 'slice-1.md');
+  writeFileSync(crossSinglePath, crossSingle, 'utf8');
+  const cliCross = runTriage(['--report', crossSinglePath, '--manifest', sharded.manifestPath, '--root', repo, '--strict', '--json']);
+  assert.equal(cliCross.status, 2, cliCross.stdout + cliCross.stderr);
+  assert.ok(JSON.parse(cliCross.stdout).unverifiedOrOutOfRange.some((u) => u.reason === 'out-of-slice-citation'));
+
+  const singleStg = stageDotPack({
+    files: [path.join(repo, 'src', 'a.mjs')],
+    root: repo,
+    mode: 'deep',
+    delivery: 'local-disk',
+    localOut: sink,
+    expectedOutputs: ['deep-1.md'],
+    out: path.join(scratchRoot, 'w4-single-stage'),
+  });
+  const unfencedRep = `checked: src/a.mjs\nnot checked: none\n${JSON.stringify({ findings: [], execution_meta: { slices_completed: [1] } })}\n${END_OF_REPORT_MARKER}\n`;
+  const unfRes = triageDotOutput({ reportText: unfencedRep, reportFileName: 'deep-1.md', manifest: singleStg.manifest, strictSchema: true });
+  assert.equal(unfRes.ok, false);
+  assert.ok(unfRes.contractErrors.some((e) => e.reason === 'unfenced-findings-json'));
+
+  const missingSlices1 = `checked: src/a.mjs\nnot checked: none\n\`\`\`json\n${JSON.stringify({ findings: [] })}\n\`\`\`\n${END_OF_REPORT_MARKER}\n`;
+  const ms1Res = triageDotOutput({ reportText: missingSlices1, reportFileName: 'deep-1.md', manifest: singleStg.manifest, strictSchema: true });
+  assert.equal(ms1Res.ok, false);
+  assert.ok(ms1Res.contractErrors.some((e) => e.reason === 'missing-slices-completed'));
+
+  const rawBindingU64 = `{"spec_sha256":"${'a'.repeat(64)}","abi_h_sha256":"${'b'.repeat(64)}","base_gen":9007199254740993,"base_bank":"A","base_wasm_sha256":"${'c'.repeat(64)}","base_source_sha256":"${'d'.repeat(64)}","attempt":1,"max_attempts":3}`;
+  const parsedU64 = parseHealV2Reply(`\`\`\`json\n{"binding":${rawBindingU64},"root_cause":["slot.c:1"]}\n\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint f(void) { return 0; }\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`);
+  assert.equal(parsedU64.kind, 'Candidate');
+  assert.equal(parsedU64.binding.base_gen, '9007199254740993');
+  const badC = parseHealV2Reply(`\`\`\`json\n{"binding":${rawBindingU64},"root_cause":["slot.c:1"]}\n\`\`\`\n\`\`\`c\nUNSAT\nNope.\n\`\`\`\n${END_OF_REPORT_MARKER}\n`);
+  assert.equal(badC.kind, 'Malformed');
+  // U-08: fence whitespace & base_gen: 0 parity with spec-bank/src/doctor.rs
+  for (const raw of [
+    `  \`\`\`json\n{"binding":${rawBindingU64},"root_cause":["slot.c:1"]}\n\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`,
+    `\`\`\`json \n{"binding":${rawBindingU64},"root_cause":["slot.c:1"]}\n\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`,
+    `\`\`\`json\n{"binding":${rawBindingU64},"root_cause":["slot.c:1"]}\n\`\`\` \n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`,
+    `\`\`\`json\n{"binding":{"spec_sha256":"${'a'.repeat(64)}","abi_h_sha256":"${'b'.repeat(64)}","base_gen":0,"base_bank":"A","base_wasm_sha256":"${'c'.repeat(64)}","base_source_sha256":"${'d'.repeat(64)}","attempt":1,"max_attempts":3},"root_cause":["slot.c:1"]}\n\`\`\`\n\`\`\`c\n/* SPECBANK_CANDIDATE_BEGIN */\nint x;\n/* SPECBANK_CANDIDATE_END */\n\`\`\`\n${END_OF_REPORT_MARKER}\n`,
+  ]) {
+    assert.equal(parseHealV2Reply(raw).kind, 'Malformed');
   }
 });

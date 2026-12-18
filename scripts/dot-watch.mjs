@@ -37,7 +37,9 @@ import { inspectNoReparsePath, isWithinRoot, pathKey, realPathNative } from '../
 import { VALID_CONTRACTS, sha256Buf } from './stage-dot-pack.mjs';
 import {
   MAX_REPORT_FILE_BYTES,
+  getAllowedSliceFiles,
   inspectReportDir,
+  readBoundedRegularFile,
   readBoundedUtf8RegularFile,
   triageDotReportDir,
   validateExpectedOutputs,
@@ -52,6 +54,111 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 const clampTimerMs = (ms, minMs = 10) => Math.min(MAX_TIMER_MS, Math.max(minMs, Math.floor(Number.isFinite(ms) ? ms : minMs)));
+const IN_PROCESS_WATCH_LOCKS = new Set();
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function acquireWatchLock(lockDir, { attemptId = null, manifestSha256 = null } = {}) {
+  ensurePrivateDir(lockDir);
+  const lockPath = path.join(lockDir, '.watch.lock');
+  const lockKey = pathKey(lockPath);
+  if (IN_PROCESS_WATCH_LOCKS.has(lockKey)) {
+    return {
+      ok: false,
+      reason: 'WATCH_BUSY',
+      detail: 'Another active watcher in this process holds .watch.lock in --receipt-dir',
+    };
+  }
+  const token = randomBytes(12).toString('hex');
+  const payload = Buffer.from(
+    `${JSON.stringify({ pid: process.pid, token, attemptId, manifestSha256, createdAt: new Date().toISOString() })}\n`,
+    'utf8',
+  );
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fd = null;
+    try {
+      fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | O_NOFOLLOW_FLAG, 0o600);
+      let offset = 0;
+      while (offset < payload.length) {
+        const n = writeSync(fd, payload, offset, payload.length - offset);
+        if (n <= 0) throw new Error('Short write on .watch.lock');
+        offset += n;
+      }
+      const lockStat = fstatSync(fd, { bigint: true });
+      const fdToClose = fd;
+      fd = null;
+      closeSync(fdToClose);
+      IN_PROCESS_WATCH_LOCKS.add(lockKey);
+      let released = false;
+      return {
+        ok: true,
+        lockPath,
+        release() {
+          if (released) return;
+          released = true;
+          IN_PROCESS_WATCH_LOCKS.delete(lockKey);
+          try {
+            const curSt = lstatSync(lockPath, { bigint: true });
+            if (curSt.dev === lockStat.dev && curSt.ino === lockStat.ino) {
+              unlinkSync(lockPath);
+            }
+          } catch { /* already removed */ }
+        },
+      };
+    } catch (err) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      if (!err || err.code !== 'EEXIST') {
+        return {
+          ok: false,
+          reason: 'WATCH_BUSY',
+          detail: `Failed acquiring .watch.lock (${err?.code || err?.message || 'IO_ERROR'})`,
+        };
+      }
+      // Inspect existing .watch.lock safely; reclaim ONLY if owner PID is confirmed dead!
+      let reclaimed = false;
+      try {
+        const lst = lstatSync(lockPath, { bigint: true });
+        if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= 16384n) {
+          const raw = readBoundedUtf8RegularFile(lockPath, { maxBytes: 16384, label: '.watch.lock', allowSymlink: false }).text;
+          const parsed = JSON.parse(raw);
+          const ownerPid = Number(parsed?.pid);
+          if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
+            const reSt = lstatSync(lockPath, { bigint: true });
+            if (reSt.dev === lst.dev && reSt.ino === lst.ino) {
+              unlinkSync(lockPath);
+              reclaimed = true;
+            }
+          }
+        }
+      } catch {
+        reclaimed = false;
+      }
+      if (!reclaimed) {
+        return {
+          ok: false,
+          reason: 'WATCH_BUSY',
+          detail: 'Another active dot-watch process holds .watch.lock in --receipt-dir',
+        };
+      }
+    }
+  }
+  return {
+    ok: false,
+    reason: 'WATCH_BUSY',
+    detail: 'Unable to acquire exclusive .watch.lock in --receipt-dir',
+  };
+}
 
 const IMMEDIATE_HARD_REASONS = new Set([
   'reparse-point',
@@ -65,6 +172,28 @@ const IMMEDIATE_HARD_REASONS = new Set([
   'invalid-utf8',
   'toctou-mutated',
   'unreadable-report',
+]);
+
+const DEFERRABLE_CONTRACT_REASONS = new Set([
+  'missing-sha256',
+  'file-not-in-manifest',
+  'line-out-of-range',
+  'missing-line-number',
+  'sha256-mismatch',
+  'sha256-invalid-length',
+  'conflicting-sha256',
+  'out-of-slice-citation',
+  'unverified-citation',
+  'invalid-finding-schema',
+  'malformed-findings-json',
+  'missing-findings-payload',
+  'missing-structured-findings',
+  'missing-checked-header',
+  'missing-slices-completed',
+  'heal-contract-invalid',
+  'duplicate-slice-coverage',
+  'slice-coverage-mismatch',
+  'stale-or-incomplete-anchor',
 ]);
 
 // START_BLOCK_CONTROL_DIR_AND_ATOMIC_WRITE
@@ -193,6 +322,8 @@ export async function watchDotBurst({
   maxLockWaitMs = DEFAULT_MAX_LOCK_WAIT_MS,
   separateDrift = false,
   allowCrlf = false,
+  strictSchema = false,
+  waitAll = false,
   once = false,
   allowShortSettle = false,
   maxFileBytes = MAX_REPORT_FILE_BYTES,
@@ -205,6 +336,16 @@ export async function watchDotBurst({
     label: '--manifest',
     allowSymlink: false,
   });
+  const manifestInspect = inspectNoReparsePath(manifestPath, {
+    label: '--manifest',
+    allowMissingTail: false,
+    allowTilde: false,
+    checkPortableSegments: false,
+    expectKind: 'file',
+  });
+  const canonicalManifestDir = manifestInspect.ok
+    ? path.dirname(manifestInspect.canonicalPath)
+    : path.dirname(path.resolve(manifestPath));
   const manifestBuf = manifestRead.buf;
   const manifestSha256 = sha256Buf(manifestBuf);
 
@@ -236,7 +377,25 @@ export async function watchDotBurst({
     throw new Error(`Invalid contract "${effectiveContract}". Allowed: ${VALID_CONTRACTS.join(', ')}`);
   }
 
-  const publishRequested = Boolean(receiptDir || verifiedDir);
+  // A-O-07: Publishing verified copies REQUIRES --receipt-dir (lease + terminal receipt); no unreceipted publishing!
+  if (!once && verifiedDir && !receiptDir) {
+    return {
+      exitCode: 2,
+      ok: false,
+      deliveryOk: false,
+      reason: 'RECEIPT_DIR_REQUIRED',
+      validatorVersion: VALIDATOR_VERSION,
+      contract: effectiveContract,
+      manifestSha256,
+      published: false,
+      hardFailures: [{
+        file: '--verified-dir',
+        reason: 'receipt-dir-required',
+        detail: 'Refused: --verified-dir publish mode requires --receipt-dir for exclusive lease and terminal batch receipt',
+      }],
+    };
+  }
+  const publishRequested = Boolean(receiptDir);
   const publishEnabled = publishRequested && !once;
   if (publishEnabled && !allowShortSettle && settleMs < MIN_PUBLISH_SETTLE_MS) {
     throw new Error(
@@ -309,6 +468,22 @@ export async function watchDotBurst({
     }
   }
 
+  if (isWithinRoot(canonicalReportDir, canonicalManifestDir) || isWithinRoot(canonicalManifestDir, canonicalReportDir)) {
+    return {
+      exitCode: 2,
+      ok: false,
+      reason: 'MANIFEST_DIR_OVERLAP',
+      validatorVersion: VALIDATOR_VERSION,
+      contract: effectiveContract,
+      manifestSha256,
+      hardFailures: [{
+        file: '--report-dir',
+        reason: 'manifest-dir-overlap',
+        detail: 'Refused: --report-dir sink must be disjoint from --manifest directory',
+      }],
+    };
+  }
+
   const forbiddenControlRoots = [canonicalReportDir, canonicalRoot].filter(Boolean);
 
   let canonicalReceiptDir = null;
@@ -326,11 +501,26 @@ export async function watchDotBurst({
       };
     }
     canonicalReceiptDir = rc.canonicalDir;
+    if (isWithinRoot(canonicalReceiptDir, canonicalManifestDir) || isWithinRoot(canonicalManifestDir, canonicalReceiptDir)) {
+      return {
+        exitCode: 2,
+        ok: false,
+        reason: 'MANIFEST_DIR_OVERLAP',
+        validatorVersion: VALIDATOR_VERSION,
+        contract: effectiveContract,
+        manifestSha256,
+        hardFailures: [{
+          file: '--receipt-dir',
+          reason: 'manifest-dir-overlap',
+          detail: 'Refused: --receipt-dir must be disjoint from --manifest directory',
+        }],
+      };
+    }
   }
 
   let canonicalVerifiedDir = null;
   if (verifiedDir) {
-    // Require --verified-dir to be disjoint from --receipt-dir as well as --report-dir and --root!
+    // Require --verified-dir to be disjoint from --receipt-dir as well as --report-dir, --root, and --manifest dir!
     const verifiedForbidden = [...forbiddenControlRoots, canonicalReceiptDir].filter(Boolean);
     const vc = validateControlSubdir(verifiedDir, '--verified-dir', verifiedForbidden);
     if (!vc.ok) {
@@ -345,6 +535,21 @@ export async function watchDotBurst({
       };
     }
     canonicalVerifiedDir = vc.canonicalDir;
+    if (isWithinRoot(canonicalVerifiedDir, canonicalManifestDir) || isWithinRoot(canonicalManifestDir, canonicalVerifiedDir)) {
+      return {
+        exitCode: 2,
+        ok: false,
+        reason: 'MANIFEST_DIR_OVERLAP',
+        validatorVersion: VALIDATOR_VERSION,
+        contract: effectiveContract,
+        manifestSha256,
+        hardFailures: [{
+          file: '--verified-dir',
+          reason: 'manifest-dir-overlap',
+          detail: 'Refused: --verified-dir must be disjoint from --manifest directory',
+        }],
+      };
+    }
   }
 
   const caseInsensitiveFs = process.platform === 'win32' || process.platform === 'darwin';
@@ -353,11 +558,12 @@ export async function watchDotBurst({
   let softStallEmitted = false;
   let partialStallEmitted = false;
 
-  // Per-slice observation map: fileName -> { dev, ino, size, sha256, observedEndMono, settled, receiptWritten }
+  const publisherEpoch = randomBytes(8).toString('hex');
+  // Per-slice observation map: fileName -> { dev, ino, size, sha256, observedEndMono, settled, buf, sliceIdx, drifted }
   const observations = new Map();
   // Per-slice lock retry tracking so permanently locked files fail closed cleanly.
   const lockStartMono = new Map();
-  // Immutable publication ledger: once published as SLICE_READY, any subsequent change fails closed exit 2.
+  // Owned copies written by THIS publisherEpoch in canonicalVerifiedDir (written ONLY during final batch commit!).
   const publishedSlices = new Map();
   const revocationErrors = [];
 
@@ -366,7 +572,36 @@ export async function watchDotBurst({
     if (publishEnabled && canonicalVerifiedDir && pub && pub.verifiedCopyPath) {
       const staleCopy = pub.verifiedCopyPath;
       try {
-        unlinkSync(staleCopy);
+        const curSt = lstatSync(staleCopy, { bigint: true });
+        if (curSt.isSymbolicLink() || !curSt.isFile()) {
+          revocationErrors.push({
+            file: fileName,
+            reason: 'revocation-identity-mismatch',
+            detail: `Refused unlinking "${fileName}": target is no longer our owned regular file (REPAIR_REQUIRED)`,
+          });
+        } else if (
+          !pub.verifiedStat
+          || curSt.dev.toString() !== pub.verifiedStat.dev
+          || curSt.ino.toString() !== pub.verifiedStat.ino
+          || Number(curSt.size) !== pub.verifiedStat.size
+        ) {
+          revocationErrors.push({
+            file: fileName,
+            reason: 'revocation-identity-mismatch',
+            detail: `Refused unlinking "${fileName}": file identity (dev/ino/size) does not match this publisher epoch (REPAIR_REQUIRED)`,
+          });
+        } else {
+          const checkOwned = verifyPublishedCopy(fileName, pub);
+          if (!checkOwned.ok) {
+            revocationErrors.push({
+              file: fileName,
+              reason: 'revocation-identity-mismatch',
+              detail: `Refused unlinking "${fileName}": ${checkOwned.detail} (REPAIR_REQUIRED)`,
+            });
+          } else {
+            unlinkSync(staleCopy);
+          }
+        }
       } catch (err) {
         if (!err || err.code !== 'ENOENT') {
           revocationErrors.push({
@@ -382,6 +617,7 @@ export async function watchDotBurst({
         atomicWriteJson(canonicalReceiptDir, `slice-${fileName}.json`, {
           attemptId: manifest.attemptId || null,
           burstId: manifest.burstId || null,
+          publisherEpoch,
           sliceId: sliceIdx + 1,
           file: fileName,
           manifestSha256,
@@ -631,7 +867,9 @@ export async function watchDotBurst({
   function evaluateSnapshot(wallNowMs) {
     const sliceStates = {};
     const hardFailures = [];
+    const deferredFailures = [];
     let settledValidCount = 0;
+    let settledOrFailedCount = 0;
     let presentCount = 0;
     let nextCheckInMs = null;
 
@@ -639,21 +877,25 @@ export async function watchDotBurst({
       const fileName = expectedOutputs[i];
       const candidatePath = path.join(canonicalReportDir, fileName);
       const readStartMono = performance.now();
+      const allowedSliceFiles = getAllowedSliceFiles(manifest, i);
       const sv = sliceVerifier(candidatePath, canonicalReportDir, fileName, {
         maxBytes: maxFileBytes,
         manifest,
         rootDir: canonicalRoot,
         contract: effectiveContract,
         allowCrlf,
+        allowedSliceFiles,
+        strictSchema,
       });
       const observedEndMono = performance.now();
 
-      const published = publishedSlices.get(fileName);
+      const prevObs = observations.get(fileName);
+      const settledPrior = Boolean(prevObs && prevObs.settled);
 
       if (!sv.present) {
         lockStartMono.delete(fileName);
-        if (published) {
-          revokePublishedSlice(fileName, i, wallNowMs);
+        if (settledPrior) {
+          observations.delete(fileName);
           hardFailures.push({
             file: fileName,
             reason: 'slice-mutated-after-ready',
@@ -673,8 +915,8 @@ export async function watchDotBurst({
       if (sv.transientWrite) {
         // transientWrite indicates openSync succeeded and the file mutated mid-read; clear prior lock timer.
         lockStartMono.delete(fileName);
-        if (published) {
-          revokePublishedSlice(fileName, i, wallNowMs, 'REVOKED_MUTATED');
+        if (settledPrior) {
+          observations.delete(fileName);
           hardFailures.push({
             file: fileName,
             reason: 'slice-mutated-after-ready',
@@ -699,9 +941,6 @@ export async function watchDotBurst({
         const startedLock = lockStartMono.get(fileName) ?? readStartMono;
         lockStartMono.set(fileName, startedLock);
         if (!once && (observedEndMono - startedLock) >= maxLockWaitMs) {
-          if (published) {
-            revokePublishedSlice(fileName, i, wallNowMs, 'REVOKED_BATCH_FAILED');
-          }
           hardFailures.push({
             file: fileName,
             reason: 'persistent-file-lock',
@@ -710,16 +949,16 @@ export async function watchDotBurst({
           sliceStates[fileName] = { state: 'FAILED', reason: 'persistent-file-lock' };
           continue;
         }
-        // For an already-settled published slice hitting an ordinary sharing violation, suspend readiness
+        // For an already-settled slice hitting an ordinary sharing violation, suspend readiness
         // without revoking as mutated or clearing its settled observation; identity & digest are re-checked on reopen.
-        if (!published) {
+        if (!settledPrior) {
           observations.delete(fileName);
         }
         sliceStates[fileName] = {
           state: 'PARTIAL',
           reason: sv.malformedReason || 'file-locked',
           ...(sv.lockCode ? { lockCode: sv.lockCode } : {}),
-          ...(published ? { suspended: true } : {}),
+          ...(settledPrior ? { suspended: true } : {}),
         };
         if (!once) {
           const retryWait = Math.min(Math.max(50, scanMs), 250);
@@ -730,19 +969,19 @@ export async function watchDotBurst({
 
       lockStartMono.delete(fileName);
 
-      // Once published as SLICE_READY, refuse any subsequent byte/inode/size mutation (never silently overwrite published copy!).
-      if (published && (
+      // Once settled as SLICE_READY, refuse any subsequent byte/inode/size mutation (never accept replacement bytes!).
+      if (settledPrior && (
         !sv.stat
-        || published.dev !== sv.stat.dev
-        || published.ino !== sv.stat.ino
-        || published.size !== sv.stat.size
-        || published.sha256 !== sv.sha256
+        || prevObs.dev !== sv.stat.dev
+        || prevObs.ino !== sv.stat.ino
+        || prevObs.size !== sv.stat.size
+        || prevObs.sha256 !== sv.sha256
       )) {
-        revokePublishedSlice(fileName, i, wallNowMs);
+        observations.delete(fileName);
         hardFailures.push({
           file: fileName,
           reason: 'slice-mutated-after-ready',
-          detail: `${fileName} mutated after already publishing verified copy (refusing silent overwrite)`,
+          detail: `${fileName} mutated after already settling as SLICE_READY (refusing silent replacement)`,
         });
         sliceStates[fileName] = { state: 'FAILED', reason: 'slice-mutated-after-ready' };
         continue;
@@ -875,107 +1114,50 @@ export async function watchDotBurst({
 
       // Settled! If it has non-partial hygiene/sentinel/contract/citation errors, fail closed exit 2 before publishing!
       if (nonPartialErrors.length > 0) {
+        settledOrFailedCount += 1;
+        if (waitAll && !once) {
+          const nonDeferrable = nonPartialErrors.filter((e) => !DEFERRABLE_CONTRACT_REASONS.has(e.reason));
+          if (nonDeferrable.length === 0) {
+            for (const e of nonPartialErrors) deferredFailures.push(e);
+            sliceStates[fileName] = {
+              state: 'FAILED_DEFERRED',
+              reason: nonPartialErrors[0].reason,
+              bytes: sv.bytes,
+              sha256: sv.sha256,
+            };
+            continue;
+          }
+        }
         for (const e of nonPartialErrors) hardFailures.push(e);
         sliceStates[fileName] = { state: 'FAILED', reason: nonPartialErrors[0].reason };
         continue;
       }
 
-      // Settled & valid! In publish mode (non-once), emit exclusive verified copy & per-slice receipt strictly inside control dirs.
+      // SB-P2-2: Settled & valid in memory ONLY — zero early public copy before the entire batch gate passes in finalizeBatch!
       const rec = observations.get(fileName);
-      if (publishEnabled && !rec.receiptWritten && !published) {
-        let verifiedCopyPath = null;
-        let createdVerifiedStat = null;
-        if (canonicalVerifiedDir) {
-          try {
-            const written = writeExclusiveVerifiedBuffer(canonicalVerifiedDir, fileName, sv.buf);
-            verifiedCopyPath = written.target;
-            createdVerifiedStat = written.stat;
-          } catch (err) {
-            const reasonCode = err && err.code === 'EEXIST' ? 'verified-copy-already-exists' : 'verified-copy-write-failed';
-            hardFailures.push({
-              file: fileName,
-              reason: reasonCode,
-              detail: err && err.code === 'EEXIST'
-                ? `Refused to overwrite pre-existing verified copy for "${fileName}"`
-                : `Failed writing verified copy for "${fileName}" (${err?.code || 'IO_ERROR'})`,
-            });
-            sliceStates[fileName] = { state: 'FAILED', reason: reasonCode };
-            continue;
-          }
-        }
-        if (canonicalReceiptDir) {
-          const sliceId = i + 1;
-          const drifted = Array.isArray(sv.evaluated) && sv.evaluated.some((ev) => ev.drifted);
-          try {
-            atomicWriteJson(canonicalReceiptDir, `slice-${fileName}.json`, {
-              attemptId: manifest.attemptId || null,
-              burstId: manifest.burstId || null,
-              sliceId,
-              file: fileName,
-              manifestSha256,
-              bytes: sv.bytes,
-              sha256: sv.sha256,
-              stat: sv.stat,
-              validatorVersion: VALIDATOR_VERSION,
-              contract: effectiveContract,
-              result: 'SLICE_READY',
-              drift: drifted,
-              verifiedCopyPath,
-              verifiedAt: new Date(wallNowMs).toISOString(),
-            });
-          } catch (receiptErr) {
-            if (verifiedCopyPath) {
-              try {
-                let sameObject = true;
-                if (createdVerifiedStat) {
-                  const curSt = lstatSync(verifiedCopyPath, { bigint: true });
-                  sameObject = curSt.dev === createdVerifiedStat.dev && curSt.ino === createdVerifiedStat.ino;
-                }
-                if (sameObject) {
-                  unlinkSync(verifiedCopyPath);
-                }
-              } catch (unlinkErr) {
-                revocationErrors.push({
-                  file: fileName,
-                  reason: 'verified-copy-rollback-failed',
-                  detail: `Failed rolling back verified copy for "${fileName}" after slice receipt error (${unlinkErr?.code || 'IO_ERROR'})`,
-                });
-              }
-            }
-            hardFailures.push({
-              file: fileName,
-              reason: 'slice-receipt-write-failed',
-              detail: `Failed writing slice receipt for "${fileName}" (${receiptErr?.code || 'IO_ERROR'})`,
-            });
-            sliceStates[fileName] = { state: 'FAILED', reason: 'slice-receipt-write-failed' };
-            continue;
-          }
-        }
+      if (rec) {
         rec.settled = true;
-        rec.receiptWritten = true;
-        publishedSlices.set(fileName, {
-          sliceIdx: i,
-          dev: sv.stat.dev,
-          ino: sv.stat.ino,
-          size: sv.stat.size,
-          sha256: sv.sha256,
-          verifiedCopyPath,
-          verifiedStat: createdVerifiedStat
-            ? {
-              dev: createdVerifiedStat.dev.toString(),
-              ino: createdVerifiedStat.ino.toString(),
-              size: Number(createdVerifiedStat.size),
-            }
-            : null,
-        });
+        rec.sliceIdx = i;
+        rec.drifted = Array.isArray(sv.evaluated) && sv.evaluated.some((ev) => ev.drifted);
+        rec.buf = Buffer.isBuffer(sv.buf) ? sv.buf : null;
       }
 
       settledValidCount += 1;
+      settledOrFailedCount += 1;
       sliceStates[fileName] = { state: 'SLICE_READY', bytes: sv.bytes, sha256: sv.sha256 };
     }
 
     const mergedHard = mergeUniqueErrors(hardFailures, revocationErrors);
-    return { sliceStates, hardFailures: mergedHard, settledValidCount, presentCount, nextCheckInMs };
+    const mergedDeferred = mergeUniqueErrors(deferredFailures);
+    return {
+      sliceStates,
+      hardFailures: mergedHard,
+      deferredFailures: mergedDeferred,
+      settledValidCount,
+      settledOrFailedCount,
+      presentCount,
+      nextCheckInMs,
+    };
   }
 
   function finalizeBatch(nowMs) {
@@ -990,17 +1172,16 @@ export async function watchDotBurst({
       maxFileBytes,
       contract: effectiveContract,
       allowCrlf,
+      strictSchema,
     });
 
     // Re-verify no slice mutated between settlement and final cross-file batch check!
-    // If ANY slice mutated, immediately unlink its invalidated verified copy and emit REVOKED_MUTATED receipt.
     const mutatedFiles = [];
     for (let idx = 0; idx < batch.files.length; idx += 1) {
       const f = batch.files[idx];
       const obs = observations.get(f.file);
       if (!obs || !f.present || !f.stat || f.stat.dev !== obs.dev || f.stat.ino !== obs.ino || f.stat.size !== obs.size || f.sha256 !== obs.sha256) {
         mutatedFiles.push(f.file);
-        revokePublishedSlice(f.file, idx, nowMs, 'REVOKED_MUTATED');
       }
     }
     if (mutatedFiles.length > 0) {
@@ -1010,54 +1191,22 @@ export async function watchDotBurst({
       return { mutatedDuringBatch: true, file: mutatedFiles[0], mutatedFiles };
     }
 
-    // Re-verify every owned published copy in --verified-dir before committing BATCH_VALID!
-    if (publishEnabled && canonicalVerifiedDir) {
-      const tamperedVerified = [];
-      for (const fileName of expectedOutputs) {
-        const pub = publishedSlices.get(fileName);
-        const check = verifyPublishedCopy(fileName, pub);
-        if (!check.ok) {
-          tamperedVerified.push({
-            file: fileName,
-            reason: 'verified-copy-tampered',
-            detail: check.detail,
-          });
-        }
-      }
-      if (tamperedVerified.length > 0) {
-        if (publishedSlices.size > 0) {
-          revokeAllPublishedSlices(nowMs, 'REVOKED_BATCH_FAILED');
-        }
-        const hardFailures = mergeUniqueErrors(tamperedVerified, revocationErrors);
-        const out = {
-          exitCode: 2,
-          ok: false,
-          deliveryOk: false,
-          taskDisposition: batch.taskDisposition,
-          reason: 'VERIFIED_COPY_TAMPERED',
-          validatorVersion: VALIDATOR_VERSION,
-          attemptId: manifest.attemptId || null,
-          burstId: manifest.burstId || null,
-          manifestSha256,
-          contract: effectiveContract,
-          published: false,
-          tamperedVerifiedFiles: tamperedVerified.map((e) => e.file),
-          unexpectedFiles: unexpectedCheck.files,
-          hardFailures,
-          ...(revocationErrors.length > 0 ? { revocationErrors: [...revocationErrors] } : {}),
-          batch,
-          verifiedAt: new Date(nowMs).toISOString(),
-        };
-        return { mutatedDuringBatch: false, result: applyTerminalBatchReceipt(out, nowMs) };
-      }
-    }
-
     let exitCode = 0;
     let reason = 'BATCH_VALID';
-    const extraHardFailures = unexpectedCheck.ok ? [] : [unexpectedCheck.error];
+    const extraHardFailures = [];
     if (!unexpectedCheck.ok) {
+      extraHardFailures.push(unexpectedCheck.error);
       exitCode = 2;
       reason = 'REPORT_DIR_LIST_FAILED';
+    } else if (unexpectedCheck.files.length > 0) {
+      // A-#11 (A-O-03): ANY extraneous entry in sink fails closed — never publish BATCH_VALID!
+      extraHardFailures.push({
+        file: '<report-dir>',
+        reason: 'unexpected-sink-entry',
+        detail: `Refused: sink directory contains unexpected file(s): ${unexpectedCheck.files.join(', ')}`,
+      });
+      exitCode = 2;
+      reason = 'UNEXPECTED_SINK_ENTRY';
     } else if (batch.hasHardFailures) {
       exitCode = 2;
       reason = 'HYGIENE_OR_CONTRACT_FAIL';
@@ -1077,10 +1226,149 @@ export async function watchDotBurst({
       }
     }
 
-    let batchPublished = publishEnabled && publishedSlices.size > 0;
-    if (exitCode === 2 && publishedSlices.size > 0) {
-      revokeAllPublishedSlices(nowMs, 'REVOKED_BATCH_FAILED');
-      batchPublished = false;
+    // SB-P2-2: Publish verified copies + per-slice receipts ONLY AFTER the entire batch gate passed cleanly!
+    let batchPublished = false;
+    if (exitCode === 0 && publishEnabled) {
+      const publishFailures = [];
+      for (let i = 0; i < expectedOutputs.length; i += 1) {
+        const fileName = expectedOutputs[i];
+        const obs = observations.get(fileName);
+        const bf = batch.files.find((f) => f.file === fileName);
+        let verifiedCopyPath = null;
+        let createdVerifiedStat = null;
+        if (canonicalVerifiedDir) {
+          let copyBuf = obs?.buf || null;
+          if (!Buffer.isBuffer(copyBuf)) {
+            const reRead = readBoundedRegularFile(path.join(canonicalReportDir, fileName), canonicalReportDir, fileName, maxFileBytes);
+            if (!reRead.present || reRead.hardError || !Buffer.isBuffer(reRead.buf) || sha256Buf(reRead.buf) !== bf?.sha256) {
+              publishFailures.push({
+                file: fileName,
+                reason: 'slice-mutated-during-batch',
+                detail: `Failed reading immutable verified bytes for "${fileName}" during publish`,
+              });
+              break;
+            }
+            copyBuf = reRead.buf;
+          }
+          try {
+            const written = writeExclusiveVerifiedBuffer(canonicalVerifiedDir, fileName, copyBuf);
+            verifiedCopyPath = written.target;
+            createdVerifiedStat = written.stat;
+          } catch (err) {
+            const reasonCode = err && err.code === 'EEXIST' ? 'verified-copy-already-exists' : 'verified-copy-write-failed';
+            publishFailures.push({
+              file: fileName,
+              reason: reasonCode,
+              detail: err && err.code === 'EEXIST'
+                ? `Refused to overwrite pre-existing verified copy for "${fileName}"`
+                : `Failed writing verified copy for "${fileName}" (${err?.code || 'IO_ERROR'})`,
+            });
+            break;
+          }
+        }
+        publishedSlices.set(fileName, {
+          sliceIdx: i,
+          dev: bf.stat.dev,
+          ino: bf.stat.ino,
+          size: bf.stat.size,
+          sha256: bf.sha256,
+          verifiedCopyPath,
+          verifiedStat: createdVerifiedStat
+            ? {
+              dev: createdVerifiedStat.dev.toString(),
+              ino: createdVerifiedStat.ino.toString(),
+              size: Number(createdVerifiedStat.size),
+            }
+            : null,
+        });
+        if (canonicalReceiptDir) {
+          try {
+            atomicWriteJson(canonicalReceiptDir, `slice-${fileName}.json`, {
+              attemptId: manifest.attemptId || null,
+              burstId: manifest.burstId || null,
+              publisherEpoch,
+              sliceId: i + 1,
+              file: fileName,
+              manifestSha256,
+              bytes: bf.bytes,
+              sha256: bf.sha256,
+              stat: bf.stat,
+              validatorVersion: VALIDATOR_VERSION,
+              contract: effectiveContract,
+              result: canonicalVerifiedDir ? 'SLICE_READY' : 'SLICE_OBSERVED_NO_COPY',
+              drift: Boolean(obs?.drifted),
+              verifiedCopyPath,
+              verifiedAt: new Date(nowMs).toISOString(),
+            });
+          } catch (receiptErr) {
+            publishFailures.push({
+              file: fileName,
+              reason: 'slice-receipt-write-failed',
+              detail: `Failed writing slice receipt for "${fileName}" (${receiptErr?.code || 'IO_ERROR'})`,
+            });
+            break;
+          }
+        }
+      }
+
+      // Re-verify EVERY written verified copy AND final sink inventory right before committing terminal batch-receipt.json!
+      if (publishFailures.length === 0 && canonicalVerifiedDir) {
+        for (const fileName of expectedOutputs) {
+          const pub = publishedSlices.get(fileName);
+          const check = verifyPublishedCopy(fileName, pub);
+          if (!check.ok) {
+            publishFailures.push({
+              file: fileName,
+              reason: 'verified-copy-tampered',
+              detail: check.detail,
+            });
+          }
+        }
+      }
+      if (publishFailures.length === 0) {
+        const postUnexpected = listUnexpectedFiles();
+        if (!postUnexpected.ok) {
+          publishFailures.push(postUnexpected.error);
+        } else if (postUnexpected.files.length > 0) {
+          publishFailures.push({
+            file: '<report-dir>',
+            reason: 'unexpected-sink-entry',
+            detail: `Unexpected sink entry appeared during final publish: ${postUnexpected.files.join(', ')}`,
+          });
+        }
+      }
+
+      if (publishFailures.length > 0) {
+        if (publishedSlices.size > 0) {
+          revokeAllPublishedSlices(nowMs, 'REVOKED_BATCH_FAILED');
+        }
+        const failReason = publishFailures[0].reason === 'verified-copy-tampered'
+          ? 'VERIFIED_COPY_TAMPERED'
+          : (publishFailures[0].reason === 'unexpected-sink-entry' ? 'UNEXPECTED_SINK_ENTRY' : 'PUBLISH_FAILED');
+        const hardFailures = mergeUniqueErrors(publishFailures, revocationErrors);
+        const out = {
+          exitCode: 2,
+          ok: false,
+          deliveryOk: false,
+          taskDisposition: batch.taskDisposition,
+          reason: failReason,
+          validatorVersion: VALIDATOR_VERSION,
+          publisherEpoch,
+          attemptId: manifest.attemptId || null,
+          burstId: manifest.burstId || null,
+          manifestSha256,
+          contract: effectiveContract,
+          published: false,
+          ...(revocationErrors.length > 0 ? { repairRequired: true, revocationErrors: [...revocationErrors] } : {}),
+          unexpectedFiles: unexpectedCheck.files,
+          hardFailures,
+          batch,
+          verifiedAt: new Date(nowMs).toISOString(),
+        };
+        return { mutatedDuringBatch: false, result: applyTerminalBatchReceipt(out, nowMs) };
+      }
+
+      batchPublished = publishedSlices.size === expectedOutputs.length;
     }
 
     const combinedHardFailures = mergeUniqueErrors(
@@ -1089,22 +1377,33 @@ export async function watchDotBurst({
       revocationErrors,
     );
 
+    const sliceDigests = Object.fromEntries(
+      expectedOutputs.map((fileName) => {
+        const pub = publishedSlices.get(fileName);
+        const bf = batch.files.find((f) => f.file === fileName);
+        return [fileName, pub?.sha256 || bf?.sha256 || null];
+      }),
+    );
+
     const out = {
       exitCode,
       ok: exitCode === 0,
-      deliveryOk: batch.deliveryOk && unexpectedCheck.ok,
+      deliveryOk: batch.deliveryOk && unexpectedCheck.ok && unexpectedCheck.files.length === 0,
       taskDisposition: batch.taskDisposition,
       reason,
       validatorVersion: VALIDATOR_VERSION,
+      publisherEpoch,
       attemptId: manifest.attemptId || null,
       burstId: manifest.burstId || null,
       manifestSha256,
       contract: effectiveContract,
+      strictSchema: Boolean(strictSchema),
       published: batchPublished,
-      ...(once ? { inspectOnly: true } : {}),
+      inspectOnly: Boolean(once),
+      sliceDigests,
       unexpectedFiles: unexpectedCheck.files,
       ...(combinedHardFailures.length > 0 ? { hardFailures: combinedHardFailures } : {}),
-      ...(revocationErrors.length > 0 ? { revocationErrors: [...revocationErrors] } : {}),
+      ...(revocationErrors.length > 0 ? { repairRequired: true, revocationErrors: [...revocationErrors] } : {}),
       batch,
       verifiedAt: new Date(nowMs).toISOString(),
     };
@@ -1118,12 +1417,24 @@ export async function watchDotBurst({
     const wallNowMs = Date.now();
     const snap = evaluateSnapshot(wallNowMs);
     const unexpectedCheck = listUnexpectedFiles();
-    if (!unexpectedCheck.ok) snap.hardFailures.push(unexpectedCheck.error);
+    if (!unexpectedCheck.ok) {
+      snap.hardFailures.push(unexpectedCheck.error);
+    } else if (unexpectedCheck.files.length > 0) {
+      // A-#11: Extraneous sink entry fails closed in --once mode too (even on partial/empty arrivals)!
+      snap.hardFailures.push({
+        file: '<report-dir>',
+        reason: 'unexpected-sink-entry',
+        detail: `Refused: sink directory contains unexpected file(s): ${unexpectedCheck.files.join(', ')}`,
+      });
+    }
     if (snap.hardFailures.length > 0) {
+      const onlyListFail = !unexpectedCheck.ok && snap.hardFailures.length === 1;
+      const onlyUnexpected = unexpectedCheck.ok && unexpectedCheck.files.length > 0 && snap.hardFailures.every((h) => h.reason === 'unexpected-sink-entry');
       return {
         exitCode: 2,
         ok: false,
-        reason: 'HYGIENE_OR_CONTRACT_FAIL',
+        deliveryOk: false,
+        reason: onlyListFail ? 'REPORT_DIR_LIST_FAILED' : (onlyUnexpected ? 'UNEXPECTED_SINK_ENTRY' : 'HYGIENE_OR_CONTRACT_FAIL'),
         validatorVersion: VALIDATOR_VERSION,
         manifestSha256,
         contract: effectiveContract,
@@ -1157,6 +1468,206 @@ export async function watchDotBurst({
     };
   }
 
+  // W-01 / SB-P2-2: Acquire single-writer lease (.watch.lock) in canonicalReceiptDir and check restart state fail-closed!
+  // Orphan copies, partial prior slice receipts, or mismatched batch-receipt.json -> RECONCILE_REQUIRED (ZERO silent adoption!).
+  // Only a complete matching committed BATCH_VALID set passes re-verification!
+  let watchLock = null;
+  if (publishEnabled && canonicalReceiptDir) {
+    const lockRes = acquireWatchLock(canonicalReceiptDir, {
+      attemptId: manifest.attemptId || null,
+      manifestSha256,
+    });
+    if (!lockRes.ok) {
+      return {
+        exitCode: 6,
+        ok: false,
+        reason: 'WATCH_BUSY',
+        validatorVersion: VALIDATOR_VERSION,
+        attemptId: manifest.attemptId || null,
+        burstId: manifest.burstId || null,
+        manifestSha256,
+        contract: effectiveContract,
+        published: false,
+        detail: lockRes.detail,
+      };
+    }
+    watchLock = lockRes;
+
+    const reconcileFailures = [];
+    const batchReceiptPath = path.join(canonicalReceiptDir, 'batch-receipt.json');
+    let committedReuseResult = null;
+
+    if (existsSync(batchReceiptPath)) {
+      try {
+        const rawBatch = readBoundedUtf8RegularFile(batchReceiptPath, { maxBytes: 1024 * 1024, label: 'batch-receipt.json', allowSymlink: false }).text;
+        const priorBatch = JSON.parse(rawBatch);
+        const matchesTuple = priorBatch
+          && typeof priorBatch === 'object'
+          && !Array.isArray(priorBatch)
+          && priorBatch.exitCode === 0
+          && priorBatch.ok === true
+          && priorBatch.reason === 'BATCH_VALID'
+          && priorBatch.published === true
+          && priorBatch.inspectOnly !== true
+          && priorBatch.repairRequired !== true
+          && String(priorBatch.manifestSha256 || '').toLowerCase() === manifestSha256
+          && priorBatch.validatorVersion === VALIDATOR_VERSION
+          && String(priorBatch.contract || '').toLowerCase() === effectiveContract
+          && (!strictSchema || priorBatch.strictSchema === true)
+          && (priorBatch.attemptId ?? null) === (manifest.attemptId ?? null)
+          && priorBatch.sliceDigests
+          && typeof priorBatch.sliceDigests === 'object';
+
+        if (matchesTuple) {
+          let allCopiesVerified = true;
+          // U-10: Require --verified-dir to re-verify copied bytes AND check full sink inventory before reusing prior batch!
+          if (!canonicalVerifiedDir) {
+            reconcileFailures.push({
+              file: '--verified-dir',
+              reason: 'reconcile-required',
+              detail: 'Cannot reuse committed batch-receipt.json without --verified-dir to verify copied bytes',
+            });
+            allCopiesVerified = false;
+          } else {
+            const reuseUnexpected = listUnexpectedFiles();
+            if (!reuseUnexpected.ok) {
+              reconcileFailures.push(reuseUnexpected.error);
+              allCopiesVerified = false;
+            } else if (reuseUnexpected.files.length > 0) {
+              reconcileFailures.push({
+                file: '<report-dir>',
+                reason: 'unexpected-sink-entry',
+                detail: `Refused restart reuse: sink directory contains unexpected file(s): ${reuseUnexpected.files.join(', ')}`,
+              });
+              allCopiesVerified = false;
+            }
+            const existingVerified = existsSync(canonicalVerifiedDir) ? readdirSync(canonicalVerifiedDir) : [];
+            const expectedSet = new Set(expectedOutputs);
+            for (const f of existingVerified) {
+              if (!expectedSet.has(f)) {
+                reconcileFailures.push({
+                  file: f,
+                  reason: 'reconcile-required',
+                  detail: `Unexpected orphan file "${f}" present in --verified-dir alongside committed batch-receipt.json`,
+                });
+                allCopiesVerified = false;
+              }
+            }
+            for (const fileName of expectedOutputs) {
+              const expectedSha = String(priorBatch.sliceDigests[fileName] || '').trim().toLowerCase();
+              if (!SHA256_HEX_RE.test(expectedSha)) {
+                reconcileFailures.push({
+                  file: fileName,
+                  reason: 'reconcile-required',
+                  detail: `Committed batch-receipt.json missing valid SHA-256 for "${fileName}"`,
+                });
+                allCopiesVerified = false;
+                continue;
+              }
+              const copyPath = path.join(canonicalVerifiedDir, fileName);
+              const copyRead = readBoundedRegularFile(copyPath, canonicalVerifiedDir, fileName, maxFileBytes);
+              if (!copyRead.present || copyRead.hardError || !Buffer.isBuffer(copyRead.buf) || sha256Buf(copyRead.buf) !== expectedSha) {
+                reconcileFailures.push({
+                  file: fileName,
+                  reason: 'reconcile-required',
+                  detail: `Committed verified copy "${fileName}" is missing or digest disagrees with batch-receipt.json`,
+                });
+                allCopiesVerified = false;
+              }
+            }
+          }
+          if (allCopiesVerified && reconcileFailures.length === 0) {
+            committedReuseResult = { ...priorBatch, reusedVerifiedBatch: true };
+          }
+        } else if (priorBatch?.repairRequired === true) {
+          reconcileFailures.push({
+            file: 'batch-receipt.json',
+            reason: 'reconcile-required',
+            detail: 'Prior batch-receipt.json is flagged repairRequired=true; explicit operator reconciliation required',
+          });
+        } else if (priorBatch?.published === true || priorBatch?.reason === 'BATCH_VALID') {
+          reconcileFailures.push({
+            file: 'batch-receipt.json',
+            reason: 'reconcile-required',
+            detail: 'Prior committed batch-receipt.json does not match current (manifestSha256, validatorVersion, contract, strictSchema, attemptId)',
+          });
+        }
+      } catch (err) {
+        reconcileFailures.push({
+          file: 'batch-receipt.json',
+          reason: 'reconcile-required',
+          detail: `Unreadable or malformed prior batch-receipt.json (${err?.message || 'ERR'})`,
+        });
+      }
+    }
+
+    if (committedReuseResult && reconcileFailures.length === 0) {
+      watchLock.release();
+      return committedReuseResult;
+    }
+
+    // Without a matching committed BATCH_VALID receipt, ANY orphan verified copy or non-revoked prior slice receipt requires reconciliation!
+    if (canonicalVerifiedDir && existsSync(canonicalVerifiedDir)) {
+      let existingCopies = [];
+      try {
+        existingCopies = readdirSync(canonicalVerifiedDir);
+      } catch (err) {
+        reconcileFailures.push({
+          file: '--verified-dir',
+          reason: 'reconcile-required',
+          detail: `Failed listing --verified-dir on restart (${err?.code || 'IO_ERROR'})`,
+        });
+      }
+      for (const orphanName of existingCopies) {
+        reconcileFailures.push({
+          file: orphanName,
+          reason: 'reconcile-required',
+          detail: `Orphan verified copy "${orphanName}" exists in --verified-dir without a matching committed batch-receipt.json`,
+        });
+      }
+    }
+
+    for (const fileName of expectedOutputs) {
+      const sliceReceiptPath = path.join(canonicalReceiptDir, `slice-${fileName}.json`);
+      if (!existsSync(sliceReceiptPath)) continue;
+      try {
+        const raw = readBoundedUtf8RegularFile(sliceReceiptPath, { maxBytes: 256 * 1024, label: `slice-${fileName}.json`, allowSymlink: false }).text;
+        const priorRec = JSON.parse(raw);
+        const priorResult = String(priorRec?.result || '');
+        if (!priorResult.startsWith('REVOKED_')) {
+          reconcileFailures.push({
+            file: fileName,
+            reason: 'reconcile-required',
+            detail: `Uncommitted prior slice receipt (${priorResult || 'unknown'}) exists for "${fileName}" without matching committed batch-receipt.json`,
+          });
+        }
+      } catch (err) {
+        reconcileFailures.push({
+          file: fileName,
+          reason: 'reconcile-required',
+          detail: `Unreadable or malformed prior slice receipt for "${fileName}" (${err?.message || 'ERR'})`,
+        });
+      }
+    }
+
+    if (reconcileFailures.length > 0) {
+      watchLock.release();
+      return {
+        exitCode: 2,
+        ok: false,
+        deliveryOk: false,
+        reason: 'RECONCILE_REQUIRED',
+        validatorVersion: VALIDATOR_VERSION,
+        attemptId: manifest.attemptId || null,
+        burstId: manifest.burstId || null,
+        manifestSha256,
+        contract: effectiveContract,
+        published: false,
+        hardFailures: reconcileFailures,
+      };
+    }
+  }
+
   // Hybrid fs.watch + periodic timer loop.
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -1167,34 +1678,61 @@ export async function watchDotBurst({
     let settleTimer = null;
     let deadlineTimer = null;
 
-    function cleanup() {
+    function stopSources() {
       if (watcher) { try { watcher.close(); } catch { /* ignore */ } watcher = null; }
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
       if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
     }
 
+    function releaseLease() {
+      if (watchLock) { try { watchLock.release(); } catch { /* ignore */ } watchLock = null; }
+    }
+
     function finish(payload) {
       if (finished) return;
       finished = true;
-      cleanup();
+      stopSources();
+      releaseLease();
       resolve(payload);
     }
 
     function fail(err) {
       if (finished) return;
       finished = true;
-      cleanup();
-      if (publishedSlices.size > 0) {
-        try {
-          revokeAllPublishedSlices(Date.now(), 'REVOKED_BATCH_FAILED');
-        } catch (cleanupErr) {
-          revocationErrors.push({
-            file: '<watch>',
-            reason: 'unexpected-cleanup-failed',
-            detail: `Failed revoking published slices during error cleanup: ${cleanupErr?.code || cleanupErr?.message || 'ERR'}`,
+      // SB-P2-1: Stop scheduling FIRST, revoke ONLY owned copies & persist failure receipt UNDER STILL-HELD LEASE, release lease LAST!
+      stopSources();
+      try {
+        if (publishedSlices.size > 0) {
+          try {
+            revokeAllPublishedSlices(Date.now(), 'REVOKED_BATCH_FAILED');
+          } catch (cleanupErr) {
+            revocationErrors.push({
+              file: '<watch>',
+              reason: 'unexpected-cleanup-failed',
+              detail: `Failed revoking published slices during error cleanup: ${cleanupErr?.code || cleanupErr?.message || 'ERR'}`,
+            });
+          }
+        }
+        if (publishEnabled && canonicalReceiptDir) {
+          writeTerminalBatchReceipt({
+            exitCode: 2,
+            ok: false,
+            deliveryOk: false,
+            reason: 'WATCH_INTERNAL_ERROR',
+            validatorVersion: VALIDATOR_VERSION,
+            publisherEpoch,
+            attemptId: manifest.attemptId || null,
+            burstId: manifest.burstId || null,
+            manifestSha256,
+            contract: effectiveContract,
+            published: false,
+            ...(revocationErrors.length > 0 ? { repairRequired: true, revocationErrors: [...revocationErrors] } : {}),
+            verifiedAt: new Date().toISOString(),
           });
         }
+      } finally {
+        releaseLease();
       }
       if (revocationErrors.length > 0 && err && typeof err === 'object') {
         try {
@@ -1243,13 +1781,16 @@ export async function watchDotBurst({
           const wallNowMs = Date.now();
           const snap = evaluateSnapshot(wallNowMs);
           const nowMono = performance.now();
-          if (snap.hardFailures.length > 0) {
+          const hasTerminalFailure = snap.hardFailures.length > 0
+            || (snap.deferredFailures.length > 0 && (!waitAll || snap.settledOrFailedCount >= expectedOutputs.length));
+          if (hasTerminalFailure) {
             if (publishedSlices.size > 0) {
               revokeAllPublishedSlices(wallNowMs, 'REVOKED_BATCH_FAILED');
             }
             const unexpectedCheck = listUnexpectedFiles();
             const allHard = mergeUniqueErrors(
               snap.hardFailures,
+              snap.deferredFailures,
               unexpectedCheck.ok ? [] : [unexpectedCheck.error],
               revocationErrors,
             );
@@ -1261,6 +1802,7 @@ export async function watchDotBurst({
               manifestSha256,
               contract: effectiveContract,
               published: false,
+              ...(waitAll && snap.deferredFailures.length > 0 ? { waitedForAllSlices: snap.settledOrFailedCount >= expectedOutputs.length } : {}),
               unexpectedFiles: unexpectedCheck.files,
               sliceStates: snap.sliceStates,
               hardFailures: allHard,
@@ -1310,18 +1852,29 @@ export async function watchDotBurst({
         const unexpectedCheck = listUnexpectedFiles();
         if (!unexpectedCheck.ok) {
           snap.hardFailures.push(unexpectedCheck.error);
+        } else if (unexpectedCheck.files.length > 0) {
+          snap.hardFailures.push({
+            file: '<report-dir>',
+            reason: 'unexpected-sink-entry',
+            detail: `Refused: sink directory contains unexpected file(s): ${unexpectedCheck.files.join(', ')}`,
+          });
         }
-        if (snap.hardFailures.length > 0) {
+        if (snap.hardFailures.length > 0 || snap.deferredFailures.length > 0) {
           if (publishedSlices.size > 0) {
             revokeAllPublishedSlices(wallNowMs, 'REVOKED_BATCH_FAILED');
           }
-          const allHard = mergeUniqueErrors(snap.hardFailures, revocationErrors);
+          const allHard = mergeUniqueErrors(snap.hardFailures, snap.deferredFailures, revocationErrors);
+          const onlyUnexpected = unexpectedCheck.ok
+            && unexpectedCheck.files.length > 0
+            && snap.deferredFailures.length === 0
+            && snap.hardFailures.every((h) => h.reason === 'unexpected-sink-entry');
           const out = {
             exitCode: 2,
             ok: false,
-            reason: !unexpectedCheck.ok && snap.hardFailures.length === 1
+            deliveryOk: false,
+            reason: !unexpectedCheck.ok && snap.hardFailures.length === 1 && snap.deferredFailures.length === 0
               ? 'REPORT_DIR_LIST_FAILED'
-              : 'HYGIENE_OR_CONTRACT_FAIL',
+              : (onlyUnexpected ? 'UNEXPECTED_SINK_ENTRY' : 'HYGIENE_OR_CONTRACT_FAIL'),
             validatorVersion: VALIDATOR_VERSION,
             manifestSha256,
             contract: effectiveContract,
@@ -1347,19 +1900,25 @@ export async function watchDotBurst({
           finish(fin.result);
           return;
         }
-        const publishedSliceNames = [...publishedSlices.keys()];
+        const revokedPartialSlices = [...publishedSlices.keys()];
+        if (publishedSlices.size > 0) {
+          revokeAllPublishedSlices(wallNowMs, 'REVOKED_WATCHDOG_TIMEOUT');
+        }
+        const allHard = mergeUniqueErrors(snap.hardFailures, revocationErrors);
         const out = {
-          exitCode: 4,
+          exitCode: revocationErrors.length > 0 ? 2 : 4,
           ok: false,
-          reason: 'WATCHDOG_TIMEOUT',
+          reason: revocationErrors.length > 0 ? 'WATCHDOG_TIMEOUT_REVOCATION_FAILED' : 'WATCHDOG_TIMEOUT',
           validatorVersion: VALIDATOR_VERSION,
           manifestSha256,
           contract: effectiveContract,
-          published: publishedSliceNames.length > 0,
-          publishedSlices: publishedSliceNames,
+          published: false,
+          publishedSlices: [],
+          ...(revokedPartialSlices.length > 0 ? { revokedSlices: revokedPartialSlices } : {}),
           unexpectedFiles: unexpectedCheck.files,
           sliceStates: snap.sliceStates,
-          hardFailures: snap.hardFailures,
+          hardFailures: allHard,
+          ...(revocationErrors.length > 0 ? { revocationErrors: [...revocationErrors] } : {}),
           presentCount: snap.presentCount,
           expectedCount: expectedOutputs.length,
           elapsedMs: Math.round(nowMono - startedAtMono),
@@ -1394,6 +1953,8 @@ export function parseArgs(argv) {
     timeoutSec: 720,
     separateDrift: false,
     allowCrlf: false,
+    strictSchema: false,
+    waitAll: false,
     once: false,
     json: false,
     help: false,
@@ -1414,6 +1975,8 @@ export function parseArgs(argv) {
     if (arg === '--once') { opts.once = true; continue; }
     if (arg === '--separate-drift') { opts.separateDrift = true; continue; }
     if (arg === '--allow-crlf') { opts.allowCrlf = true; continue; }
+    if (arg === '--strict-schema') { opts.strictSchema = true; continue; }
+    if (arg === '--wait-all') { opts.waitAll = true; continue; }
     if (arg === '--manifest') { opts.manifest = needVal('--manifest'); continue; }
     if (arg === '--expected-manifest-sha256') { opts.expectedManifestSha256 = needVal('--expected-manifest-sha256'); continue; }
     if (arg === '--report-dir') { opts.reportDir = needVal('--report-dir'); continue; }
@@ -1459,6 +2022,8 @@ function usageText() {
     '  --timeout-sec <sec>                Soft deadline returning exit 4 (default: 720)',
     '  --separate-drift                   Return exit 3 (DRIFT_ONLY) strictly on pure workspace drift (requires --root)',
     '  --allow-crlf                       Allow CRLF line endings (default: strict LF-only)',
+    '  --strict-schema                    Enforce full audit-findings-v2 schema (headers, fenced JSON findings, multi-slice coverage)',
+    '  --wait-all                         Defer non-security citation/contract slice failures until remaining slices arrive or timeout (still fails closed exit 2)',
     '  --once                             Single non-publishing inspection pass (exit 0/2/3/4)',
     '  --json                             Emit structured JSON output on every exit code (except -h/--help)',
   ].join('\n');
@@ -1502,6 +2067,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       timeoutSec: opts.timeoutSec,
       separateDrift: opts.separateDrift,
       allowCrlf: opts.allowCrlf,
+      strictSchema: opts.strictSchema,
+      waitAll: opts.waitAll,
       once: opts.once,
       allowShortSettle: false,
       onSoftStall: (ev) => {

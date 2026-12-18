@@ -26,6 +26,10 @@ import {
   stripUnsafeChars,
   validateAuditFindingsV2,
 } from '../lib/findings.mjs';
+import {
+  HEAL_V2_MAX_BYTES,
+  parseHealV2Reply,
+} from '../lib/heal-v2.mjs';
 import { checkNodeVersion } from '../lib/node-version.mjs';
 import {
   inspectNoReparsePath,
@@ -228,6 +232,7 @@ export function extractUnsatBlocks(reportText, reportFile = null) {
 
   let openFence = null;
   let fenceKind = null;
+  let fenceTag = '';
   let fenceBody = [];
   let fenceStartLine = 0;
 
@@ -241,10 +246,13 @@ export function extractUnsatBlocks(reportText, reportFile = null) {
         if (marker[0] !== '`' || !info.includes('`')) {
           openFence = { ch: marker[0], len: marker.length };
           const tag = info.split(/\s+/)[0].toUpperCase();
+          fenceTag = tag;
           if (tag === 'UNSAT' || tag === 'SPEC_CONFLICT') {
             fenceKind = tag;
           } else if (tag === 'JSON' || tag === 'JSONC' || tag === '') {
             fenceKind = 'JSON_MAYBE';
+          } else if (tag === 'TEXT' || tag === 'TXT') {
+            fenceKind = 'TEXT_MAYBE';
           } else {
             fenceKind = null;
           }
@@ -278,28 +286,53 @@ export function extractUnsatBlocks(reportText, reportFile = null) {
             body: fenceBody.join('\n').trim(),
             ...(reportFile ? { reportFile } : {}),
           });
+        } else if (fenceKind === 'TEXT_MAYBE') {
+          const firstNonEmpty = fenceBody.map((l) => l.trim()).find((l) => l.length > 0) || '';
+          if (firstNonEmpty === 'UNSAT' || firstNonEmpty === 'SPEC_CONFLICT') {
+            blocks.push({
+              kind: firstNonEmpty,
+              format: 'fenced',
+              line: fenceStartLine,
+              body: fenceBody.join('\n').trim(),
+              ...(reportFile ? { reportFile } : {}),
+            });
+          }
         } else if (fenceKind === 'JSON_MAYBE') {
-          try {
-            const obj = JSON.parse(fenceBody.join('\n'));
-            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-              const statusVal = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
-              if (statusVal === 'UNSAT' || statusVal === 'SPEC_CONFLICT') {
-                const reason = typeof obj.reason === 'string'
-                  ? obj.reason.trim()
-                  : (typeof obj.detail === 'string' ? obj.detail.trim() : '');
-                blocks.push({
-                  kind: statusVal,
-                  format: 'json',
-                  line: fenceStartLine,
-                  body: reason,
-                  ...(reportFile ? { reportFile } : {}),
-                });
+          const firstNonEmpty = fenceTag === ''
+            ? (fenceBody.map((l) => l.trim()).find((l) => l.length > 0) || '')
+            : '';
+          if (firstNonEmpty === 'UNSAT' || firstNonEmpty === 'SPEC_CONFLICT') {
+            blocks.push({
+              kind: firstNonEmpty,
+              format: 'fenced',
+              line: fenceStartLine,
+              body: fenceBody.join('\n').trim(),
+              ...(reportFile ? { reportFile } : {}),
+            });
+          } else {
+            try {
+              const obj = JSON.parse(fenceBody.join('\n'));
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                const statusVal = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
+                if (statusVal === 'UNSAT' || statusVal === 'SPEC_CONFLICT') {
+                  const reason = typeof obj.reason === 'string'
+                    ? obj.reason.trim()
+                    : (typeof obj.detail === 'string' ? obj.detail.trim() : '');
+                  blocks.push({
+                    kind: statusVal,
+                    format: 'json',
+                    line: fenceStartLine,
+                    body: reason,
+                    ...(reportFile ? { reportFile } : {}),
+                  });
+                }
               }
-            }
-          } catch { /* ignore non-JSON fences */ }
+            } catch { /* ignore non-JSON fences */ }
+          }
         }
         openFence = null;
         fenceKind = null;
+        fenceTag = '';
         fenceBody = [];
       } else if (fenceKind) {
         fenceBody.push(line);
@@ -347,6 +380,53 @@ export function extractCheckedHeader(reportText) {
     }
   }
   return { checked, notChecked };
+}
+
+export function checkStrictOpeningCheckedHeaders(reportText) {
+  const text = String(reportText || '').replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
+  let openFence = null;
+  const openingNonEmpty = [];
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!openFence) {
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        const info = fenceMatch[2] || '';
+        if (marker[0] !== '`' || !info.includes('`')) {
+          openFence = { ch: marker[0], len: marker.length };
+          continue;
+        }
+      }
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      openingNonEmpty.push(trimmed);
+      if (openingNonEmpty.length >= 2) break;
+    } else {
+      const closeRe = openFence.ch === '`' ? /^ {0,3}(`{3,})\s*$/ : /^ {0,3}(~{3,})\s*$/;
+      const closeMatch = closeRe.exec(line);
+      if (closeMatch && closeMatch[1].length >= openFence.len) {
+        openFence = null;
+      }
+    }
+  }
+
+  if (openingNonEmpty.length < 2) {
+    return {
+      ok: false,
+      detail: '--strict-schema audit-findings-v2 requires opening "checked: <value>" and "not checked: <value>" lines as the first two non-empty lines',
+    };
+  }
+  const line1 = /^checked:\s*(.+)$/.exec(openingNonEmpty[0]);
+  const line2 = /^not checked:\s*(.+)$/.exec(openingNonEmpty[1]);
+  if (!line1 || !line1[1].trim() || !line2 || !line2[1].trim()) {
+    return {
+      ok: false,
+      detail: '--strict-schema audit-findings-v2 requires literal opening "checked: <value>" (line 1) followed by "not checked: <value>" (line 2) outside code fences',
+    };
+  }
+  return { ok: true, checked: line1[1].trim(), notChecked: line2[1].trim() };
 }
 
 function stripJsonFindingsBlocks(text) {
@@ -724,14 +804,17 @@ function validateDeclaredSlicesCoverage(decl, {
   return errs;
 }
 
-function extractStructuredFindings(reportText) {
+function extractStructuredFindings(reportText, { strictSchema = false } = {}) {
   const { fences } = scanFindingsJsonFences(reportText);
   let parsed = null;
+  let sourceKind = 'none';
   if (fences.length > 0) {
     const malformed = fences.find((f) => f.malformedDetail);
     if (malformed) {
       return {
         parsed: null,
+        sourceKind: 'fenced',
+        unfencedFallbackRejected: false,
         citations: [],
         executionMeta: null,
         declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
@@ -742,6 +825,8 @@ function extractStructuredFindings(reportText) {
     if (fences.length > 1) {
       return {
         parsed: null,
+        sourceKind: 'fenced',
+        unfencedFallbackRejected: false,
         citations: [],
         executionMeta: null,
         declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
@@ -750,13 +835,31 @@ function extractStructuredFindings(reportText) {
       };
     }
     parsed = fences[0].parsed;
+    sourceKind = 'fenced';
   } else {
-    // Legacy unfenced fallback only when no top-level JSON findings fence is present.
-    parsed = parseFindings(reportText);
+    const unfenced = parseFindings(reportText);
+    if (strictSchema) {
+      // A-#10 (A-O-01): strict-schema REQUIRES fenced JSON (sourceKind='fenced'); never silently fall back to unfenced JSON!
+      return {
+        parsed: null,
+        sourceKind: unfenced ? 'unfenced' : 'none',
+        unfencedFallbackRejected: Boolean(unfenced),
+        citations: [],
+        executionMeta: null,
+        declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
+        malformedFindingsJson: false,
+        malformedFindingsDetail: '',
+      };
+    }
+    // Legacy unfenced fallback only outside --strict-schema when no top-level JSON findings fence is present.
+    parsed = unfenced;
+    sourceKind = parsed ? 'unfenced' : 'none';
   }
   if (!parsed) {
     return {
       parsed: null,
+      sourceKind,
+      unfencedFallbackRejected: false,
       citations: [],
       executionMeta: null,
       declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
@@ -790,6 +893,8 @@ function extractStructuredFindings(reportText) {
 
   return {
     parsed,
+    sourceKind,
+    unfencedFallbackRejected: false,
     citations,
     executionMeta,
     declaredSlicesCompleted: extractDeclaredSlicesCompleted(parsed, executionMeta),
@@ -814,17 +919,51 @@ function readBoundedRawRegularFile(filePath, {
   maxBytes = MAX_REPORT_FILE_BYTES,
   label = 'file',
   allowSymlink = false,
+  requireSingleLink = false,
 } = {}) {
+  let targetPath = filePath;
+  let expectedLst = null;
+  if (!allowSymlink) {
+    const check = inspectNoReparsePath(filePath, {
+      label,
+      allowMissingTail: false,
+      allowTilde: false,
+      checkPortableSegments: false,
+      expectKind: 'file',
+      maxFileBytes: maxBytes,
+    });
+    if (!check.ok) {
+      if (check.reason === 'reparse-point') {
+        throw new GateRefusalError('reparse-point', label, `Refused symlink/reparse point for ${label}`);
+      }
+      if (check.reason === 'oversized-file') {
+        throw new GateRefusalError('oversized-report', label, `${label} exceeds ${maxBytes} byte limit`);
+      }
+      throw new Error(check.detail || `Invalid file for ${label}`);
+    }
+    targetPath = check.canonicalPath;
+    expectedLst = lstatSync(targetPath, { bigint: true });
+    if (expectedLst.isSymbolicLink() || !expectedLst.isFile()) {
+      throw new GateRefusalError('not-regular-file', label, `Expected regular non-symlink file for ${label}`);
+    }
+  }
+
   let fd = null;
   try {
     const flags = fsConstants.O_RDONLY | O_NONBLOCK_FLAG | (allowSymlink ? 0 : O_NOFOLLOW_FLAG);
-    fd = openSync(filePath, flags);
+    fd = openSync(targetPath, flags);
     const fstPre = fstatSync(fd, { bigint: true });
     if (!fstPre.isFile()) {
-      throw new Error(`Expected regular file for ${label}`);
+      throw new GateRefusalError('not-regular-file', label, `Expected regular file for ${label}`);
+    }
+    if (expectedLst && (fstPre.dev !== expectedLst.dev || fstPre.ino !== expectedLst.ino)) {
+      throw new GateRefusalError('toctou-mutated', label, `${label} identity changed during open`);
+    }
+    if (requireSingleLink && fstPre.nlink !== 1n) {
+      throw new GateRefusalError('hardlink-refused', label, `Refused hardlinked ${label} (nlink=${fstPre.nlink.toString()})`);
     }
     if (fstPre.size > BigInt(maxBytes)) {
-      throw new Error(`${label} exceeds ${maxBytes} byte limit (${fstPre.size.toString()} bytes)`);
+      throw new GateRefusalError('oversized-report', label, `${label} exceeds ${maxBytes} byte limit (${fstPre.size.toString()} bytes)`);
     }
     const chunks = [];
     let totalRead = 0;
@@ -836,15 +975,29 @@ function readBoundedRawRegularFile(filePath, {
       if (n <= 0) break;
       totalRead += n;
       if (totalRead > maxBytes) {
-        throw new Error(`${label} grew past ${maxBytes} byte limit during read`);
+        throw new GateRefusalError('oversized-report', label, `${label} grew past ${maxBytes} byte limit during read`);
       }
       chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
     }
+    const fstPost = fstatSync(fd, { bigint: true });
+    if (fstPost.dev !== fstPre.dev || fstPost.ino !== fstPre.ino || fstPost.size !== BigInt(totalRead)) {
+      throw new GateRefusalError('toctou-mutated', label, `${label} mutated during read`);
+    }
     const buf = Buffer.concat(chunks, totalRead);
-    return { buf, bytes: totalRead };
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    return {
+      buf,
+      bytes: totalRead,
+      sha256,
+      stat: {
+        dev: fstPost.dev.toString(),
+        ino: fstPost.ino.toString(),
+        size: Number(fstPost.size),
+      },
+    };
   } catch (err) {
     if (err && err.code === 'ELOOP') {
-      throw new Error(`Refused symlink for ${label}`);
+      throw new GateRefusalError('reparse-point', label, `Refused symlink for ${label}`);
     }
     throw err;
   } finally {
@@ -973,7 +1126,7 @@ function normalizeParsedFindingsForValidation(parsed) {
   };
 }
 
-function evaluateCitation(c, { manifestByRel, rootDir, workspaceCache, requireSha = true }) {
+function evaluateCitation(c, { manifestByRel, rootDir, workspaceCache, requireSha = true, allowedSliceFiles = null }) {
   const entry = manifestByRel.get(c.resolvedFile) || null;
   const normalizedSha = c.sha256 ? c.sha256.replace(/^0x/i, '').toLowerCase() : '';
   const fileLabel = entry ? entry.rel : c.rawFile;
@@ -1001,6 +1154,19 @@ function evaluateCitation(c, { manifestByRel, rootDir, workspaceCache, requireSh
         ...baseRecord,
         reason: 'file-not-in-manifest',
         detail: `Cited file "${c.rawFile}" is not present in manifest.json`,
+      },
+    };
+  }
+
+  if (allowedSliceFiles && !allowedSliceFiles.has(entry.rel)) {
+    return {
+      anchorKey,
+      normalizedSha,
+      bucket: 'unverified',
+      record: {
+        ...baseRecord,
+        reason: 'out-of-slice-citation',
+        detail: `Cited file "${entry.rel}" is outside this slice's assigned manifest files`,
       },
     };
   }
@@ -1192,6 +1358,30 @@ function buildManifestIndex(manifest) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || !Array.isArray(manifest.files)) {
     throw new GateRefusalError('invalid-manifest', '<manifest>', 'Invalid manifest: expected object with files[] array');
   }
+  if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== 1) {
+    throw new GateRefusalError('invalid-manifest', '<manifest>', `Unsupported manifest schemaVersion: ${String(manifest.schemaVersion)}`);
+  }
+  if (manifest.slices !== undefined) {
+    if (!Array.isArray(manifest.slices)) {
+      throw new GateRefusalError('invalid-manifest', '<manifest>', 'Invalid manifest: slices must be an array when present');
+    }
+    const seenSliceIds = new Set();
+    for (let i = 0; i < manifest.slices.length; i += 1) {
+      const sl = manifest.slices[i];
+      if (!sl || typeof sl !== 'object' || Array.isArray(sl)) {
+        throw new GateRefusalError('invalid-manifest', '<manifest>', `Invalid manifest.slices[${i}]: expected object`);
+      }
+      if (sl.sliceId !== undefined) {
+        if (typeof sl.sliceId !== 'number' || !Number.isSafeInteger(sl.sliceId) || sl.sliceId < 1) {
+          throw new GateRefusalError('invalid-manifest', '<manifest>', `Invalid manifest.slices[${i}].sliceId: expected positive safe integer`);
+        }
+        if (seenSliceIds.has(sl.sliceId)) {
+          throw new GateRefusalError('invalid-manifest', '<manifest>', `Duplicate manifest sliceId: ${sl.sliceId}`);
+        }
+        seenSliceIds.add(sl.sliceId);
+      }
+    }
+  }
   const manifestByRel = new Map();
   const knownList = [];
   for (let i = 0; i < manifest.files.length; i += 1) {
@@ -1358,6 +1548,575 @@ function aggregateEvaluatedCitations(evaluated, manifestByRel) {
   };
 }
 
+export function getAllowedSliceFiles(manifest, sliceIdx) {
+  if (!manifest || typeof manifest !== 'object') return null;
+  if (Array.isArray(manifest.slices) && manifest.slices.length > 0) {
+    const sl = manifest.slices[sliceIdx];
+    if (!sl || !Array.isArray(sl.files) || sl.files.length === 0) return null;
+    const set = new Set();
+    for (const item of sl.files) {
+      if (typeof item === 'string' && item.trim()) {
+        set.add(item.replace(/^(?:\.\/)+/, ''));
+      } else if (item && typeof item === 'object' && typeof item.rel === 'string' && item.rel.trim()) {
+        set.add(item.rel.replace(/^(?:\.\/)+/, ''));
+      }
+    }
+    return set.size > 0 ? set : null;
+  }
+  // Legacy unsharded manifest without slices[]: restrict strictly to manifest.files[].rel.
+  if (Array.isArray(manifest.files) && manifest.files.length > 0) {
+    const set = new Set();
+    for (const item of manifest.files) {
+      if (item && typeof item === 'object' && typeof item.rel === 'string' && item.rel.trim()) {
+        set.add(item.rel.replace(/^(?:\.\/)+/, ''));
+      }
+    }
+    return set.size > 0 ? set : null;
+  }
+  return null;
+}
+
+function normalizeOutputLookupKey(name) {
+  const nfc = String(name || '').normalize('NFC');
+  return process.platform === 'win32' ? nfc.toLowerCase() : nfc;
+}
+
+/**
+ * DOT-P1-4: Resolve exact single-file slice membership (sliceId + allowedSliceFiles) from validated
+ * manifest delivery map or explicit --slice override. Never falls back to unrestricted null allow-all
+ * on sharded manifests!
+ */
+export function resolveSingleFileSliceContext(manifest, reportFileName = '<report>', explicitSliceId = null) {
+  const rawSlices = Array.isArray(manifest?.slices) ? manifest.slices : [];
+  const sliceEntries = rawSlices.length > 0
+    ? rawSlices.map((sl, idx) => ({
+      sliceIdx: idx,
+      sliceId: Number.isSafeInteger(sl?.sliceId) && sl.sliceId >= 1 ? sl.sliceId : idx + 1,
+      allowedSliceFiles: getAllowedSliceFiles(manifest, idx),
+    }))
+    : [{
+      sliceIdx: 0,
+      sliceId: 1,
+      allowedSliceFiles: getAllowedSliceFiles(manifest, 0),
+    }];
+
+  const hasExplicit = explicitSliceId !== null && explicitSliceId !== undefined;
+  let explicitEntry = null;
+  if (hasExplicit) {
+    if (!Number.isSafeInteger(explicitSliceId) || explicitSliceId < 1) {
+      return {
+        ok: false,
+        sliceIdx: null,
+        sliceId: null,
+        allowedSliceFiles: new Set(),
+        error: {
+          file: reportFileName,
+          reason: 'invalid-slice-id',
+          detail: `${reportFileName}: explicit --slice must be a positive integer (got ${String(explicitSliceId)})`,
+        },
+      };
+    }
+    explicitEntry = sliceEntries.find((s) => s.sliceId === explicitSliceId) || null;
+    if (!explicitEntry) {
+      return {
+        ok: false,
+        sliceIdx: null,
+        sliceId: null,
+        allowedSliceFiles: new Set(),
+        error: {
+          file: reportFileName,
+          reason: 'invalid-slice-id',
+          detail: `${reportFileName}: explicit --slice ${explicitSliceId} is not present in manifest.slices`,
+        },
+      };
+    }
+  }
+
+  // Unsharded 1-slice manifest: unambiguous slice 0.
+  if (sliceEntries.length === 1) {
+    const only = sliceEntries[0];
+    return {
+      ok: true,
+      sliceIdx: only.sliceIdx,
+      sliceId: only.sliceId,
+      allowedSliceFiles: only.allowedSliceFiles,
+      error: null,
+    };
+  }
+
+  // Sharded manifest (>1 slices): build validated expectedOutputs -> slice mapping.
+  const expectedOutputs = Array.isArray(manifest?.delivery?.expectedOutputs)
+    ? manifest.delivery.expectedOutputs
+    : [];
+  const outputMap = new Map();
+  let duplicateKey = false;
+  if (expectedOutputs.length === sliceEntries.length) {
+    for (let idx = 0; idx < expectedOutputs.length; idx += 1) {
+      const name = expectedOutputs[idx];
+      if (typeof name !== 'string' || !name.trim()) continue;
+      const key = normalizeOutputLookupKey(name);
+      if (outputMap.has(key)) {
+        duplicateKey = true;
+        break;
+      }
+      outputMap.set(key, sliceEntries[idx]);
+    }
+  }
+
+  if (duplicateKey) {
+    return {
+      ok: false,
+      sliceIdx: null,
+      sliceId: null,
+      allowedSliceFiles: new Set(),
+      error: {
+        file: reportFileName,
+        reason: 'ambiguous-slice-mapping',
+        detail: `${reportFileName}: manifest.delivery.expectedOutputs contains case/NFC-colliding filenames`,
+      },
+    };
+  }
+
+  const baseName = reportFileName && reportFileName !== '<report>' ? path.basename(String(reportFileName)) : null;
+  const mappedEntry = baseName ? (outputMap.get(normalizeOutputLookupKey(baseName)) || null) : null;
+
+  if (explicitEntry) {
+    if (mappedEntry && mappedEntry.sliceId !== explicitEntry.sliceId) {
+      return {
+        ok: false,
+        sliceIdx: null,
+        sliceId: null,
+        allowedSliceFiles: new Set(),
+        error: {
+          file: reportFileName,
+          reason: 'slice-mapping-conflict',
+          detail: `${reportFileName}: explicit --slice ${explicitEntry.sliceId} conflicts with manifest delivery mapping for "${baseName}" (slice ${mappedEntry.sliceId})`,
+        },
+      };
+    }
+    if (!explicitEntry.allowedSliceFiles || explicitEntry.allowedSliceFiles.size === 0) {
+      return {
+        ok: false,
+        sliceIdx: explicitEntry.sliceIdx,
+        sliceId: explicitEntry.sliceId,
+        allowedSliceFiles: new Set(),
+        error: {
+          file: reportFileName,
+          reason: 'empty-slice-scope',
+          detail: `${reportFileName}: slice ${explicitEntry.sliceId} has no assigned manifest files`,
+        },
+      };
+    }
+    return {
+      ok: true,
+      sliceIdx: explicitEntry.sliceIdx,
+      sliceId: explicitEntry.sliceId,
+      allowedSliceFiles: explicitEntry.allowedSliceFiles,
+      error: null,
+    };
+  }
+
+  if (mappedEntry) {
+    if (!mappedEntry.allowedSliceFiles || mappedEntry.allowedSliceFiles.size === 0) {
+      return {
+        ok: false,
+        sliceIdx: mappedEntry.sliceIdx,
+        sliceId: mappedEntry.sliceId,
+        allowedSliceFiles: new Set(),
+        error: {
+          file: reportFileName,
+          reason: 'empty-slice-scope',
+          detail: `${reportFileName}: mapped slice ${mappedEntry.sliceId} has no assigned manifest files`,
+        },
+      };
+    }
+    return {
+      ok: true,
+      sliceIdx: mappedEntry.sliceIdx,
+      sliceId: mappedEntry.sliceId,
+      allowedSliceFiles: mappedEntry.allowedSliceFiles,
+      error: null,
+    };
+  }
+
+  return {
+    ok: false,
+    sliceIdx: null,
+    sliceId: null,
+    allowedSliceFiles: new Set(),
+    error: {
+      file: reportFileName,
+      reason: 'unmapped-slice-output',
+      detail: `${reportFileName}: cannot map single-file report to a slice in ${sliceEntries.length}-slice manifest; match an expectedOutputs filename or pass explicit --slice <id>`,
+    },
+  };
+}
+
+/**
+ * Unified pure byte/text report validator (DOT-P1-3, DOT-P1-4, DOT-P1-5, A-#10).
+ * Called identically by single-file triageDotOutput, directory verifySliceFileHandle / triageDotReportDir,
+ * dot-watch, and codex-lane pre-sink spool validation. Zero filesystem writes.
+ */
+export function verifyReportBytes({
+  rawBuf = null,
+  reportText = null,
+  fileName = '<report>',
+  manifest = null,
+  manifestByRel = null,
+  knownFiles = null,
+  rootDir = null,
+  workspaceCache = null,
+  contract = null,
+  allowCrlf = false,
+  allowedSliceFiles = null,
+  expectedSliceId = null,
+  strictSchema = false,
+  detectPartial = false,
+  expectedBinding = null,
+  extraContractErrors = [],
+} = {}) {
+  const effectiveContract = String(contract || manifest?.contract || 'audit-findings-v2').toLowerCase();
+  if (!VALID_CONTRACTS.includes(effectiveContract)) {
+    throw new Error(`Invalid contract "${effectiveContract}". Allowed: ${VALID_CONTRACTS.join(', ')}`);
+  }
+
+  let mByRel = manifestByRel;
+  let kFiles = knownFiles;
+  if (!mByRel && manifest) {
+    const idx = buildManifestIndex(manifest);
+    mByRel = idx.manifestByRel;
+    kFiles = idx.knownFiles;
+  }
+
+  const hygieneErrors = [];
+  const rawBytes = Buffer.isBuffer(rawBuf) ? rawBuf.length : Buffer.byteLength(String(reportText || ''), 'utf8');
+  const rawSha256 = Buffer.isBuffer(rawBuf)
+    ? createHash('sha256').update(rawBuf).digest('hex')
+    : sha256Hex(String(reportText || ''));
+
+  let decodedText = null;
+  let partialUtf8 = false;
+
+  if (Buffer.isBuffer(rawBuf)) {
+    if (hasUtf8BomBytes(rawBuf)) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'utf8-bom',
+        detail: `"${fileName}" begins with forbidden UTF-8 BOM [0xEF, 0xBB, 0xBF]`,
+      });
+    }
+    if (rawBuf.includes(0x00)) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'null-byte',
+        detail: `"${fileName}" contains embedded NUL byte`,
+      });
+    }
+    if (hasBareCrBytes(rawBuf)) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'bare-cr',
+        detail: `"${fileName}" contains bare CR (0x0D not followed by 0x0A)`,
+      });
+    } else if ((!allowCrlf || effectiveContract === 'heal-v2') && hasCrlfBytes(rawBuf)) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'crlf-not-allowed',
+        detail: `"${fileName}" contains CRLF (0x0D 0x0A); strict LF-only line endings required`,
+      });
+    }
+    try {
+      decodedText = UTF8_FATAL_DECODER.decode(rawBuf);
+    } catch {
+      if (detectPartial && hygieneErrors.length === 0) {
+        let streamOk = false;
+        try {
+          new TextDecoder('utf-8', { fatal: true }).decode(rawBuf, { stream: true });
+          streamOk = true;
+        } catch {
+          streamOk = false;
+        }
+        if (streamOk) partialUtf8 = true;
+      }
+      if (!partialUtf8) {
+        hygieneErrors.push({
+          file: fileName,
+          reason: 'invalid-utf8',
+          detail: `"${fileName}" is not valid UTF-8`,
+        });
+      }
+    }
+  } else {
+    decodedText = String(reportText || '');
+    if (decodedText.startsWith('\uFEFF')) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'utf8-bom',
+        detail: `"${fileName}" begins with forbidden UTF-8 BOM [0xEF, 0xBB, 0xBF]`,
+      });
+    }
+    if (decodedText.includes('\u0000')) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'null-byte',
+        detail: `"${fileName}" contains embedded NUL byte`,
+      });
+    }
+    if (/\r(?!\n)/.test(decodedText)) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'bare-cr',
+        detail: `"${fileName}" contains bare CR (0x0D not followed by 0x0A)`,
+      });
+    } else if ((!allowCrlf || effectiveContract === 'heal-v2') && decodedText.includes('\r\n')) {
+      hygieneErrors.push({
+        file: fileName,
+        reason: 'crlf-not-allowed',
+        detail: `"${fileName}" contains CRLF (0x0D 0x0A); strict LF-only line endings required`,
+      });
+    }
+  }
+
+  if (decodedText === null) {
+    return {
+      file: fileName,
+      bytes: rawBytes,
+      sha256: rawSha256,
+      contract: effectiveContract,
+      citationCheck: effectiveContract === 'heal-v2' ? 'envelope-only' : 'strict-anchors',
+      complete: false,
+      truncated: true,
+      partial: partialUtf8,
+      partialUtf8,
+      endMarkerFound: false,
+      endMarkerAtEnd: false,
+      markerInFenceOnly: false,
+      trailingTextAfterMarker: false,
+      unclosedFence: false,
+      malformedReason: partialUtf8 ? 'incomplete-utf8-eof' : hygieneErrors[0].reason,
+      hygieneErrors: partialUtf8 ? [] : hygieneErrors,
+      contractErrors: [...extraContractErrors],
+      executionMeta: null,
+      declaredSlicesCompleted: { present: false, valid: true, conflict: false, ids: [] },
+      hasStructuredFindings: false,
+      findingsCount: 0,
+      validFindingsCount: 0,
+      unsatBlocks: [],
+      hasUnsatOrConflict: false,
+      checkedSummary: { checked: [], notChecked: [] },
+      evaluated: [],
+      healParsed: null,
+    };
+  }
+
+  const truncation = detectTruncation(decodedText);
+  const effectiveAllowCrlf = allowCrlf && effectiveContract !== 'heal-v2';
+  const postSentinel = checkStrictPostSentinel(decodedText, truncation, { allowCrlf: effectiveAllowCrlf });
+  if (postSentinel.strayPostSentinelBytes) {
+    hygieneErrors.push({
+      file: fileName,
+      reason: 'stray-post-sentinel-bytes',
+      detail: `${fileName}: ${postSentinel.detail}`,
+    });
+  } else if (postSentinel.nonLiteralMarker) {
+    hygieneErrors.push({
+      file: fileName,
+      reason: 'malformed-end-marker',
+      detail: `${fileName}: ${postSentinel.detail}`,
+    });
+  }
+
+  const fileTruncated = truncation.truncated || postSentinel.strayPostSentinelBytes || postSentinel.nonLiteralMarker;
+  const fileMalformedReason = truncation.malformedReason
+    || (postSentinel.strayPostSentinelBytes ? 'stray-post-sentinel-bytes' : null)
+    || (postSentinel.nonLiteralMarker ? 'malformed-end-marker' : null);
+  const partial = detectPartial && hygieneErrors.length === 0 && (
+    truncation.malformedReason === 'missing-end-marker'
+    || truncation.malformedReason === 'unclosed-code-fence'
+  );
+
+  // DOT-P1-5: For heal-v2 NEVER run generic extractUnsatBlocks! Use ONLY the single canonical parseHealV2Reply!
+  let unsatBlocks = effectiveContract === 'heal-v2' ? [] : extractUnsatBlocks(decodedText, fileName === '<report>' ? null : fileName);
+  const checkedSummary = extractCheckedHeader(decodedText);
+  const contractErrors = [...extraContractErrors];
+
+  let findingsCount = 0;
+  let validFindingsCount = 0;
+  let hasStructuredFindings = false;
+  let executionMeta = null;
+  let declaredSlicesCompleted = { present: false, valid: true, conflict: false, ids: [] };
+  const evaluated = [];
+  let citationCheck = 'strict-anchors';
+  let healParsed = null;
+
+  if (effectiveContract === 'design-md') {
+    if (!fileTruncated && (checkedSummary.checked.length === 0 || checkedSummary.notChecked.length === 0)) {
+      contractErrors.push({
+        file: fileName,
+        reason: 'missing-checked-header',
+        detail: `${fileName}: design-md contract requires both checked: and not checked: header lines`,
+      });
+    }
+    if (mByRel) {
+      const wsCache = workspaceCache || new Map();
+      const proseCitations = extractProseCitations(decodedText);
+      for (const c of proseCitations) {
+        const canon = canonicalizeFilePath(c.rawFile, kFiles) || c.rawFile.replace(/\\/g, '/');
+        if (mByRel.has(canon)) {
+          evaluated.push(evaluateCitation(
+            { ...c, resolvedFile: canon, ...(fileName !== '<report>' ? { reportFile: fileName } : {}) },
+            { manifestByRel: mByRel, rootDir, workspaceCache: wsCache, requireSha: false, allowedSliceFiles },
+          ));
+        }
+      }
+    }
+    citationCheck = evaluated.length > 0 ? 'manifest-anchors-verified' : 'envelope-only';
+  } else if (effectiveContract === 'heal-v2') {
+    citationCheck = 'envelope-only';
+    if (rawBytes > HEAL_V2_MAX_BYTES) {
+      contractErrors.push({
+        file: fileName,
+        reason: 'oversized-report',
+        detail: `heal-v2 report exceeds ${HEAL_V2_MAX_BYTES} byte limit (${rawBytes} bytes)`,
+      });
+    } else if (!fileTruncated && hygieneErrors.length === 0) {
+      healParsed = parseHealV2Reply(Buffer.isBuffer(rawBuf) ? rawBuf : decodedText, { expectedBinding });
+      if (!healParsed.ok) {
+        contractErrors.push({
+          file: fileName,
+          reason: 'heal-contract-invalid',
+          detail: `${fileName}: ${healParsed.detail}`,
+        });
+      } else if (healParsed.kind === 'Negative') {
+        unsatBlocks = [{
+          kind: healParsed.negativeKind,
+          format: 'fenced',
+          line: healParsed.block2Line,
+          body: healParsed.rationaleText,
+          ...(fileName !== '<report>' ? { reportFile: fileName } : {}),
+        }];
+      }
+    }
+  } else {
+    // audit-findings-v2 (default)
+    const wsCache = workspaceCache || new Map();
+    const structured = extractStructuredFindings(decodedText, { strictSchema });
+    executionMeta = structured.executionMeta;
+    declaredSlicesCompleted = structured.declaredSlicesCompleted;
+    hasStructuredFindings = Boolean(structured.parsed);
+    const proseCitations = extractProseCitations(decodedText);
+    const auditValidation = structured.parsed ? validateAuditFindingsV2(structured.parsed, kFiles || createKnownFiles([])) : null;
+    findingsCount = auditValidation ? auditValidation.total : 0;
+    validFindingsCount = auditValidation ? auditValidation.validCount : 0;
+
+    if (!fileTruncated && !hasStructuredFindings && structured.malformedFindingsJson) {
+      contractErrors.push({
+        file: fileName,
+        reason: 'malformed-findings-json',
+        detail: `${fileName}: ${structured.malformedFindingsDetail || 'fenced JSON findings block is malformed'}`,
+      });
+    }
+    if (!fileTruncated && auditValidation && auditValidation.invalidCount > 0) {
+      const sampleErrors = auditValidation.errors.slice(0, 3).join('; ');
+      contractErrors.push({
+        file: fileName,
+        reason: 'invalid-finding-schema',
+        detail: `${fileName}: ${auditValidation.invalidCount} of ${findingsCount} structured JSON findings failed audit-findings-v2 schema validation (${sampleErrors})`,
+      });
+    }
+
+    if (mByRel) {
+      for (const c of [...structured.citations, ...proseCitations]) {
+        const canon = canonicalizeFilePath(c.rawFile, kFiles) || c.rawFile.replace(/\\/g, '/');
+        evaluated.push(evaluateCitation(
+          { ...c, resolvedFile: canon, ...(fileName !== '<report>' ? { reportFile: fileName } : {}) },
+          { manifestByRel: mByRel, rootDir, workspaceCache: wsCache, requireSha: true, allowedSliceFiles },
+        ));
+      }
+    }
+
+    if (!fileTruncated && unsatBlocks.length === 0 && !hasStructuredFindings && !structured.malformedFindingsJson && evaluated.length === 0) {
+      contractErrors.push({
+        file: fileName,
+        reason: 'missing-findings-payload',
+        detail: `${fileName}: audit-findings-v2 requires a structured JSON findings payload or anchored citations (or an explicit UNSAT/SPEC_CONFLICT block)`,
+      });
+    }
+
+    if (strictSchema && !fileTruncated) {
+      const openingCheck = checkStrictOpeningCheckedHeaders(decodedText);
+      if (!openingCheck.ok) {
+        contractErrors.push({
+          file: fileName,
+          reason: 'missing-checked-header',
+          detail: `${fileName}: ${openingCheck.detail}`,
+        });
+      }
+      if (!hasStructuredFindings && unsatBlocks.length === 0 && !structured.malformedFindingsJson) {
+        contractErrors.push({
+          file: fileName,
+          reason: structured.unfencedFallbackRejected ? 'unfenced-findings-json' : 'missing-structured-findings',
+          detail: structured.unfencedFallbackRejected
+            ? `${fileName}: --strict-schema audit-findings-v2 requires a fenced \`\`\`json findings block; unfenced JSON is rejected`
+            : `${fileName}: --strict-schema audit-findings-v2 requires a fenced JSON findings block (or explicit UNSAT/SPEC_CONFLICT block); prose-only output is rejected`,
+        });
+      }
+      // A-#10 (A-O-01): require execution_meta.slices_completed even on 1-slice manifests (and findings:[]) unless explicit UNSAT/SPEC_CONFLICT!
+      if (unsatBlocks.length === 0 && !declaredSlicesCompleted.present) {
+        contractErrors.push({
+          file: fileName,
+          reason: 'missing-slices-completed',
+          detail: `${fileName}: --strict-schema audit-findings-v2 requires non-empty execution_meta.slices_completed matching assigned slice`,
+        });
+      }
+    }
+
+    if (!fileTruncated && declaredSlicesCompleted.present && expectedSliceId !== null) {
+      const rawSlices = Array.isArray(manifest?.slices) && manifest.slices.length > 0 ? manifest.slices : [{ sliceId: 1 }];
+      const validSliceIds = new Set(
+        rawSlices.map((sl, idx) => (Number.isSafeInteger(sl?.sliceId) && sl.sliceId >= 1 ? sl.sliceId : idx + 1)),
+      );
+      const sliceErrs = validateDeclaredSlicesCoverage(declaredSlicesCompleted, {
+        fileName,
+        validSliceIds,
+        expectedSliceId,
+        hasUnsatOrConflict: unsatBlocks.length > 0,
+      });
+      contractErrors.push(...sliceErrs);
+    }
+  }
+
+  return {
+    file: fileName,
+    bytes: rawBytes,
+    sha256: rawSha256,
+    contract: effectiveContract,
+    citationCheck,
+    complete: !fileTruncated && hygieneErrors.length === 0 && contractErrors.length === 0,
+    truncated: fileTruncated,
+    partial,
+    partialUtf8: false,
+    endMarkerFound: truncation.endMarkerFound,
+    endMarkerAtEnd: truncation.endMarkerAtEnd && !postSentinel.strayPostSentinelBytes && !postSentinel.nonLiteralMarker,
+    markerInFenceOnly: truncation.markerInFenceOnly,
+    trailingTextAfterMarker: truncation.trailingTextAfterMarker,
+    unclosedFence: truncation.unclosedFence,
+    malformedReason: fileMalformedReason || (hygieneErrors[0]?.reason ?? null) || (contractErrors[0]?.reason ?? null),
+    hygieneErrors,
+    contractErrors,
+    executionMeta,
+    declaredSlicesCompleted,
+    hasStructuredFindings,
+    findingsCount,
+    validFindingsCount,
+    unsatBlocks,
+    hasUnsatOrConflict: unsatBlocks.length > 0,
+    checkedSummary,
+    evaluated,
+    healParsed,
+  };
+}
+
 export function triageDotOutput({
   reportText = null,
   rawBuf = null,
@@ -1366,243 +2125,37 @@ export function triageDotOutput({
   rootDir = null,
   contract = null,
   allowCrlf = false,
+  strictSchema = false,
+  sliceId = null,
+  expectedBinding = null,
+  fileStat = null,
+  fileSha256 = null,
 }) {
   const effectiveContract = String(contract || manifest?.contract || 'audit-findings-v2').toLowerCase();
   if (!VALID_CONTRACTS.includes(effectiveContract)) {
     throw new Error(`Invalid contract "${effectiveContract}". Allowed: ${VALID_CONTRACTS.join(', ')}`);
   }
   const { manifestByRel, knownFiles } = buildManifestIndex(manifest);
-  const hygieneErrors = [];
-  let effectiveText = null;
+  const sliceCtx = resolveSingleFileSliceContext(manifest, reportFileName, sliceId);
+  const extraContractErrors = sliceCtx.ok ? [] : [sliceCtx.error];
 
-  if (Buffer.isBuffer(rawBuf)) {
-    if (hasUtf8BomBytes(rawBuf)) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'utf8-bom',
-        detail: `"${reportFileName}" begins with forbidden UTF-8 BOM [0xEF, 0xBB, 0xBF]`,
-      });
-    }
-    if (rawBuf.includes(0x00)) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'null-byte',
-        detail: `"${reportFileName}" contains embedded NUL byte`,
-      });
-    }
-    if (hasBareCrBytes(rawBuf)) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'bare-cr',
-        detail: `"${reportFileName}" contains bare CR (0x0D not followed by 0x0A)`,
-      });
-    } else if (!allowCrlf && hasCrlfBytes(rawBuf)) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'crlf-not-allowed',
-        detail: `"${reportFileName}" contains CRLF (0x0D 0x0A); strict LF-only line endings required`,
-      });
-    }
-    try {
-      effectiveText = UTF8_FATAL_DECODER.decode(rawBuf);
-    } catch {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'invalid-utf8',
-        detail: `"${reportFileName}" is not valid UTF-8`,
-      });
-      return {
-        ok: false,
-        deliveryOk: false,
-        taskDisposition: 'NOT_EVALUATED',
-        citationCheck: effectiveContract === 'heal-v2' ? 'envelope-only' : 'strict-anchors',
-        complete: false,
-        truncated: true,
-        hasHardFailures: true,
-        hardFailures: hygieneErrors,
-        hygieneErrors,
-        contractErrors: [],
-        endMarkerFound: false,
-        endMarkerAtEnd: false,
-        markerInFenceOnly: false,
-        trailingTextAfterMarker: false,
-        unclosedFence: false,
-        malformedReason: hygieneErrors[0].reason,
-        driftOnly: false,
-        driftedFiles: [],
-        mode: manifest.mode || 'unknown',
-        contract: effectiveContract,
-        executionMeta: null,
-        hasStructuredFindings: false,
-        findingsCount: 0,
-        validFindingsCount: 0,
-        unsatBlocks: [],
-        hasUnsatOrConflict: false,
-        checkedSummary: { checked: [], notChecked: [] },
-        verifiedAnchors: [],
-        staleOrIncompleteAnchors: [],
-        unverifiedOrOutOfRange: [],
-        summary: {
-          totalCitations: 0,
-          verifiedCount: 0,
-          staleOrIncompleteCount: 0,
-          unverifiedCount: 0,
-          conflictCount: 0,
-          staleCount: 0,
-          incompleteCount: 0,
-          unsatBlockCount: 0,
-        },
-      };
-    }
-  } else {
-    effectiveText = String(reportText || '');
-    if (effectiveText.startsWith('\uFEFF')) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'utf8-bom',
-        detail: `"${reportFileName}" begins with forbidden UTF-8 BOM [0xEF, 0xBB, 0xBF]`,
-      });
-    }
-    if (effectiveText.includes('\u0000')) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'null-byte',
-        detail: `"${reportFileName}" contains embedded NUL byte`,
-      });
-    }
-    if (/\r(?!\n)/.test(effectiveText)) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'bare-cr',
-        detail: `"${reportFileName}" contains bare CR (0x0D not followed by 0x0A)`,
-      });
-    } else if (!allowCrlf && effectiveText.includes('\r\n')) {
-      hygieneErrors.push({
-        file: reportFileName,
-        reason: 'crlf-not-allowed',
-        detail: `"${reportFileName}" contains CRLF (0x0D 0x0A); strict LF-only line endings required`,
-      });
-    }
-  }
-
-  const truncation = detectTruncation(effectiveText);
-  const postSentinel = checkStrictPostSentinel(effectiveText, truncation, { allowCrlf });
-  if (postSentinel.strayPostSentinelBytes) {
-    hygieneErrors.push({
-      file: reportFileName,
-      reason: 'stray-post-sentinel-bytes',
-      detail: `${reportFileName}: ${postSentinel.detail}`,
-    });
-  } else if (postSentinel.nonLiteralMarker) {
-    hygieneErrors.push({
-      file: reportFileName,
-      reason: 'malformed-end-marker',
-      detail: `${reportFileName}: ${postSentinel.detail}`,
-    });
-  }
-  const effectiveTruncated = truncation.truncated || postSentinel.strayPostSentinelBytes || postSentinel.nonLiteralMarker;
-  const effectiveEndMarkerAtEnd = truncation.endMarkerAtEnd && !postSentinel.strayPostSentinelBytes && !postSentinel.nonLiteralMarker;
-
-  const unsatBlocks = extractUnsatBlocks(effectiveText);
-  const checkedSummary = extractCheckedHeader(effectiveText);
-
-  const contractErrors = [];
-  let executionMeta = null;
-  let findingsCount = 0;
-  let validFindingsCount = 0;
-  let hasStructuredFindings = false;
-  let evaluated = [];
-  let citationCheck = 'strict-anchors';
-
-  if (effectiveContract === 'design-md') {
-    if (!effectiveTruncated && (checkedSummary.checked.length === 0 || checkedSummary.notChecked.length === 0)) {
-      contractErrors.push({
-        file: reportFileName,
-        reason: 'missing-checked-header',
-        detail: 'design-md contract requires both checked: and not checked: header lines',
-      });
-    }
-    const workspaceCache = new Map();
-    const proseCitations = extractProseCitations(effectiveText);
-    for (const c of proseCitations) {
-      const canon = canonicalizeFilePath(c.rawFile, knownFiles) || c.rawFile.replace(/\\/g, '/');
-      if (manifestByRel.has(canon)) {
-        evaluated.push(evaluateCitation({ ...c, resolvedFile: canon }, { manifestByRel, rootDir, workspaceCache, requireSha: false }));
-      }
-    }
-    citationCheck = evaluated.length > 0 ? 'manifest-anchors-verified' : 'envelope-only';
-  } else if (effectiveContract === 'heal-v2') {
-    citationCheck = 'envelope-only';
-    const byteLen = Buffer.isBuffer(rawBuf) ? rawBuf.length : Buffer.byteLength(effectiveText, 'utf8');
-    if (byteLen > MAX_HEAL_V2_BYTES) {
-      contractErrors.push({
-        file: reportFileName,
-        reason: 'oversized-report',
-        detail: `heal-v2 report exceeds ${MAX_HEAL_V2_BYTES} byte limit (${byteLen} bytes)`,
-      });
-    } else if (!effectiveTruncated && unsatBlocks.length === 0) {
-      const fences = inspectHealV2Fences(effectiveText);
-      if (!(fences.jsonCount === 1 && fences.validJson && fences.cCount === 1 && fences.validC)) {
-        contractErrors.push({
-          file: reportFileName,
-          reason: 'heal-contract-invalid',
-          detail: `heal-v2 requires exact 1 valid fenced json block and 1 non-empty fenced c block (or UNSAT/SPEC_CONFLICT); found json=${fences.jsonCount}(valid=${fences.validJson}), c=${fences.cCount}(valid=${fences.validC})`,
-        });
-      }
-    }
-  } else {
-    const structured = extractStructuredFindings(effectiveText);
-    executionMeta = structured.executionMeta;
-    hasStructuredFindings = Boolean(structured.parsed);
-    const proseCitations = extractProseCitations(effectiveText);
-    const auditValidation = structured.parsed ? validateAuditFindingsV2(structured.parsed, knownFiles) : null;
-    findingsCount = auditValidation ? auditValidation.total : 0;
-    validFindingsCount = auditValidation ? auditValidation.validCount : 0;
-    if (!effectiveTruncated && !hasStructuredFindings && structured.malformedFindingsJson) {
-      contractErrors.push({
-        file: reportFileName,
-        reason: 'malformed-findings-json',
-        detail: `${reportFileName}: ${structured.malformedFindingsDetail || 'fenced JSON findings block is malformed'}`,
-      });
-    }
-    if (!effectiveTruncated && auditValidation && auditValidation.invalidCount > 0) {
-      const sampleErrors = auditValidation.errors.slice(0, 3).join('; ');
-      contractErrors.push({
-        file: reportFileName,
-        reason: 'invalid-finding-schema',
-        detail: `${auditValidation.invalidCount} of ${findingsCount} structured JSON findings failed audit-findings-v2 schema validation (${sampleErrors})`,
-      });
-    }
-    if (!effectiveTruncated && structured.declaredSlicesCompleted.present) {
-      const rawSlices = Array.isArray(manifest.slices) && manifest.slices.length > 0 ? manifest.slices : [{ sliceId: 1 }];
-      const validSliceIds = new Set(
-        rawSlices.map((sl, idx) => (Number.isSafeInteger(sl?.sliceId) && sl.sliceId >= 1 ? sl.sliceId : idx + 1)),
-      );
-      const expectedSingleId = validSliceIds.size === 1 ? [...validSliceIds][0] : null;
-      const sliceErrs = validateDeclaredSlicesCoverage(structured.declaredSlicesCompleted, {
-        fileName: reportFileName,
-        validSliceIds,
-        expectedSliceId: expectedSingleId,
-        hasUnsatOrConflict: unsatBlocks.length > 0,
-      });
-      contractErrors.push(...sliceErrs);
-    }
-
-    // Validate EVERY citation across JSON and markdown without pre-validation deduplication.
-    const workspaceCache = new Map();
-    evaluated = [...structured.citations, ...proseCitations].map((c) => {
-      const canon = canonicalizeFilePath(c.rawFile, knownFiles) || c.rawFile.replace(/\\/g, '/');
-      return evaluateCitation({ ...c, resolvedFile: canon }, { manifestByRel, rootDir, workspaceCache, requireSha: true });
-    });
-
-    if (!effectiveTruncated && unsatBlocks.length === 0 && !hasStructuredFindings && !structured.malformedFindingsJson && evaluated.length === 0) {
-      contractErrors.push({
-        file: reportFileName,
-        reason: 'missing-findings-payload',
-        detail: 'audit-findings-v2 requires a structured JSON findings payload or anchored citations (or an explicit UNSAT/SPEC_CONFLICT block)',
-      });
-    }
-  }
+  const vr = verifyReportBytes({
+    rawBuf,
+    reportText,
+    fileName: reportFileName,
+    manifest,
+    manifestByRel,
+    knownFiles,
+    rootDir,
+    contract: effectiveContract,
+    allowCrlf,
+    allowedSliceFiles: sliceCtx.allowedSliceFiles,
+    expectedSliceId: sliceCtx.sliceId,
+    strictSchema,
+    detectPartial: false,
+    expectedBinding,
+    extraContractErrors,
+  });
 
   const {
     verifiedAnchors,
@@ -1611,13 +2164,13 @@ export function triageDotOutput({
     conflictCount,
     staleCount,
     incompleteCount,
-  } = aggregateEvaluatedCitations(evaluated, manifestByRel);
+  } = aggregateEvaluatedCitations(vr.evaluated, manifestByRel);
 
-  const hardFailures = [...hygieneErrors, ...contractErrors];
+  const hardFailures = [...vr.hygieneErrors, ...vr.contractErrors];
   const hasHardFailures = hardFailures.length > 0;
-  const complete = !effectiveTruncated && !hasHardFailures;
+  const complete = !vr.truncated && !hasHardFailures;
   const deliveryOk = complete && unverifiedOrOutOfRange.length === 0 && staleOrIncompleteAnchors.length === 0;
-  const hasUnsatOrConflict = unsatBlocks.length > 0;
+  const hasUnsatOrConflict = vr.unsatBlocks.length > 0;
   const taskDisposition = hasUnsatOrConflict
     ? 'UNSAT_OR_CONFLICT'
     : (deliveryOk ? 'RESOLVED' : 'NOT_EVALUATED');
@@ -1634,52 +2187,49 @@ export function triageDotOutput({
     incompleteCount,
   });
 
-  const malformedReason = truncation.malformedReason
-    || (postSentinel.strayPostSentinelBytes ? 'stray-post-sentinel-bytes' : null)
-    || (postSentinel.nonLiteralMarker ? 'malformed-end-marker' : null)
-    || (hygieneErrors[0]?.reason ?? null)
-    || (contractErrors[0]?.reason ?? null);
-
   return {
     ok,
     deliveryOk,
     taskDisposition,
-    citationCheck,
+    citationCheck: vr.citationCheck,
     complete,
-    truncated: effectiveTruncated,
+    truncated: vr.truncated,
     hasHardFailures,
     hardFailures,
-    hygieneErrors,
-    contractErrors,
-    endMarkerFound: truncation.endMarkerFound,
-    endMarkerAtEnd: effectiveEndMarkerAtEnd,
-    markerInFenceOnly: truncation.markerInFenceOnly,
-    trailingTextAfterMarker: truncation.trailingTextAfterMarker,
-    unclosedFence: truncation.unclosedFence,
-    malformedReason,
+    hygieneErrors: vr.hygieneErrors,
+    contractErrors: vr.contractErrors,
+    endMarkerFound: vr.endMarkerFound,
+    endMarkerAtEnd: vr.endMarkerAtEnd,
+    markerInFenceOnly: vr.markerInFenceOnly,
+    trailingTextAfterMarker: vr.trailingTextAfterMarker,
+    unclosedFence: vr.unclosedFence,
+    malformedReason: vr.malformedReason,
     driftOnly,
     driftedFiles,
     mode: manifest.mode || 'unknown',
     contract: effectiveContract,
-    executionMeta,
-    hasStructuredFindings,
-    findingsCount,
-    validFindingsCount,
-    unsatBlocks,
+    ...(sliceCtx.sliceId !== null ? { resolvedSliceId: sliceCtx.sliceId } : {}),
+    ...(fileStat ? { fileStat } : {}),
+    sha256: fileSha256 || vr.sha256,
+    executionMeta: vr.executionMeta,
+    hasStructuredFindings: vr.hasStructuredFindings,
+    findingsCount: vr.findingsCount,
+    validFindingsCount: vr.validFindingsCount,
+    unsatBlocks: vr.unsatBlocks,
     hasUnsatOrConflict,
-    checkedSummary,
+    checkedSummary: vr.checkedSummary,
     verifiedAnchors,
     staleOrIncompleteAnchors,
     unverifiedOrOutOfRange,
     summary: {
-      totalCitations: evaluated.length,
+      totalCitations: vr.evaluated.length,
       verifiedCount: verifiedAnchors.length,
       staleOrIncompleteCount: staleOrIncompleteAnchors.length,
       unverifiedCount: unverifiedOrOutOfRange.length,
       conflictCount,
       staleCount,
       incompleteCount,
-      unsatBlockCount: unsatBlocks.length,
+      unsatBlockCount: vr.unsatBlocks.length,
     },
   };
 }
@@ -1770,57 +2320,6 @@ function computeDriftSummary({
     && staleOrIncompleteAnchors.every((a) => (a.sha256Matched === true || a.sha256Provided === false) && a.workspace?.changedSinceStage === true),
   );
   return { driftedFiles, driftOnly };
-}
-
-function inspectHealV2Fences(decodedText) {
-  const lines = String(decodedText || '').replace(/\r\n?/g, '\n').split('\n');
-  let openFence = null;
-  let tag = '';
-  let body = [];
-  let jsonCount = 0;
-  let cCount = 0;
-  let validJson = false;
-  let validC = false;
-
-  for (const line of lines) {
-    if (!openFence) {
-      const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (m) {
-        const marker = m[1];
-        const info = (m[2] || '').trim();
-        if (marker[0] !== '`' || !info.includes('`')) {
-          openFence = { ch: marker[0], len: marker.length };
-          tag = info.split(/\s+/)[0].toLowerCase();
-          body = [];
-          continue;
-        }
-      }
-    } else {
-      const closeRe = openFence.ch === '`' ? /^ {0,3}(`{3,})\s*$/ : /^ {0,3}(~{3,})\s*$/;
-      const cm = closeRe.exec(line);
-      if (cm && cm[1].length >= openFence.len) {
-        const content = body.join('\n').trim();
-        if (tag === 'json' || tag === 'jsonc') {
-          jsonCount += 1;
-          if (content.length > 0) {
-            try {
-              const parsed = JSON.parse(content);
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) validJson = true;
-            } catch { /* invalid json */ }
-          }
-        } else if (tag === 'c' || tag === 'c99' || tag === 'h') {
-          cCount += 1;
-          if (content.length > 0) validC = true;
-        }
-        openFence = null;
-        tag = '';
-        body = [];
-      } else {
-        body.push(line);
-      }
-    }
-  }
-  return { jsonCount, cCount, validJson, validC };
 }
 
 export function inspectReportDir(reportDir) {
@@ -1997,6 +2496,10 @@ export function verifySliceFileHandle(candidatePath, canonicalReportDir, fileNam
   workspaceCache = null,
   contract = null,
   allowCrlf = false,
+  allowedSliceFiles = null,
+  expectedSliceId = null,
+  strictSchema = false,
+  expectedBinding = null,
 } = {}) {
   const effectiveContract = String(contract || manifest?.contract || 'audit-findings-v2').toLowerCase();
   if (!VALID_CONTRACTS.includes(effectiveContract)) {
@@ -2047,267 +2550,51 @@ export function verifySliceFileHandle(candidatePath, canonicalReportDir, fileNam
     };
   }
 
-  const buf = readRes.buf;
-  const rawSha256 = createHash('sha256').update(buf).digest('hex');
-  const hygieneErrors = [];
-
-  // Raw-byte UTF-8 BOM check [0xEF, 0xBB, 0xBF].
-  if (hasUtf8BomBytes(buf)) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'utf8-bom',
-      detail: `"${fileName}" begins with forbidden UTF-8 BOM [0xEF, 0xBB, 0xBF]`,
-    });
-  }
-  if (buf.includes(0x00)) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'null-byte',
-      detail: `"${fileName}" contains embedded NUL byte`,
-    });
-  }
-  if (hasBareCrBytes(buf)) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'bare-cr',
-      detail: `"${fileName}" contains bare CR (0x0D not followed by 0x0A)`,
-    });
-  } else if (!allowCrlf && hasCrlfBytes(buf)) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'crlf-not-allowed',
-      detail: `"${fileName}" contains CRLF (0x0D 0x0A); strict LF-only line endings required`,
-    });
-  }
-
-  let decodedText = null;
-  let partialUtf8 = false;
-  try {
-    decodedText = UTF8_FATAL_DECODER.decode(buf);
-  } catch {
-    let streamOk = false;
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(buf, { stream: true });
-      streamOk = true;
-    } catch {
-      streamOk = false;
-    }
-    if (streamOk && hygieneErrors.length === 0) {
-      partialUtf8 = true;
-    } else {
-      hygieneErrors.push({
-        file: fileName,
-        reason: 'invalid-utf8',
-        detail: `"${fileName}" is not valid UTF-8`,
-      });
-    }
-  }
-
-  if (decodedText === null) {
-    if (partialUtf8) {
-      return {
-        file: fileName,
-        present: true,
-        bytes: buf.length,
-        sha256: rawSha256,
-        stat: readRes.stat,
-        buf,
-        complete: false,
-        truncated: true,
-        partial: true,
-        partialUtf8: true,
-        malformedReason: 'incomplete-utf8-eof',
-        hygieneErrors: [],
-        contractErrors: [],
-        hasStructuredFindings: false,
-        findingsCount: 0,
-        validFindingsCount: 0,
-        unsatBlocks: [],
-        hasUnsatOrConflict: false,
-        evaluated: [],
-      };
-    }
-    return {
-      file: fileName,
-      present: true,
-      bytes: buf.length,
-      sha256: rawSha256,
-      stat: readRes.stat,
-      buf,
-      complete: false,
-      truncated: true,
-      partial: false,
-      partialUtf8: false,
-      malformedReason: hygieneErrors[0].reason,
-      hygieneErrors,
-      contractErrors: [],
-      hasStructuredFindings: false,
-      findingsCount: 0,
-      validFindingsCount: 0,
-      unsatBlocks: [],
-      hasUnsatOrConflict: false,
-      evaluated: [],
-    };
-  }
-
-  const truncation = detectTruncation(decodedText);
-  const postSentinel = checkStrictPostSentinel(decodedText, truncation, { allowCrlf });
-  if (postSentinel.strayPostSentinelBytes) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'stray-post-sentinel-bytes',
-      detail: `${fileName}: ${postSentinel.detail}`,
-    });
-  } else if (postSentinel.nonLiteralMarker) {
-    hygieneErrors.push({
-      file: fileName,
-      reason: 'malformed-end-marker',
-      detail: `${fileName}: ${postSentinel.detail}`,
-    });
-  }
-
-  const fileTruncated = truncation.truncated || postSentinel.strayPostSentinelBytes || postSentinel.nonLiteralMarker;
-  const fileMalformedReason = truncation.malformedReason
-    || (postSentinel.strayPostSentinelBytes ? 'stray-post-sentinel-bytes' : null)
-    || (postSentinel.nonLiteralMarker ? 'malformed-end-marker' : null);
-  const partial = hygieneErrors.length === 0 && (
-    truncation.malformedReason === 'missing-end-marker'
-    || truncation.malformedReason === 'unclosed-code-fence'
-  );
-
-  const unsatBlocks = extractUnsatBlocks(decodedText, fileName);
-  const checkedSummary = extractCheckedHeader(decodedText);
-  const contractErrors = [];
-
-  let findingsCount = 0;
-  let validFindingsCount = 0;
-  let hasStructuredFindings = false;
-  let executionMeta = null;
-  let declaredSlicesCompleted = { present: false, valid: true, conflict: false, ids: [] };
-  const evaluated = [];
-  let citationCheck = 'strict-anchors';
-
-  if (effectiveContract === 'design-md') {
-    if (!fileTruncated && (checkedSummary.checked.length === 0 || checkedSummary.notChecked.length === 0)) {
-      contractErrors.push({
-        file: fileName,
-        reason: 'missing-checked-header',
-        detail: `${fileName}: design-md contract requires both checked: and not checked: header lines`,
-      });
-    }
-    let mByRel = manifestByRel;
-    let kFiles = knownFiles;
-    if (!mByRel && manifest) {
-      const idx = buildManifestIndex(manifest);
-      mByRel = idx.manifestByRel;
-      kFiles = idx.knownFiles;
-    }
-    if (mByRel) {
-      const wsCache = workspaceCache || new Map();
-      const proseCitations = extractProseCitations(decodedText);
-      for (const c of proseCitations) {
-        const canon = canonicalizeFilePath(c.rawFile, kFiles) || c.rawFile.replace(/\\/g, '/');
-        if (mByRel.has(canon)) {
-          evaluated.push(evaluateCitation(
-            { ...c, resolvedFile: canon, reportFile: fileName },
-            { manifestByRel: mByRel, rootDir, workspaceCache: wsCache, requireSha: false },
-          ));
-        }
-      }
-    }
-    citationCheck = evaluated.length > 0 ? 'manifest-anchors-verified' : 'envelope-only';
-  } else if (effectiveContract === 'heal-v2') {
-    citationCheck = 'envelope-only';
-    if (!fileTruncated && unsatBlocks.length === 0) {
-      const fences = inspectHealV2Fences(decodedText);
-      if (!(fences.jsonCount === 1 && fences.validJson && fences.cCount === 1 && fences.validC)) {
-        contractErrors.push({
-          file: fileName,
-          reason: 'heal-contract-invalid',
-          detail: `${fileName}: heal-v2 requires exact 1 valid fenced json block and 1 non-empty fenced c block (or UNSAT/SPEC_CONFLICT); found json=${fences.jsonCount}(valid=${fences.validJson}), c=${fences.cCount}(valid=${fences.validC})`,
-        });
-      }
-    }
-  } else {
-    // audit-findings-v2 (default)
-    let mByRel = manifestByRel;
-    let kFiles = knownFiles;
-    if (!mByRel && manifest) {
-      const idx = buildManifestIndex(manifest);
-      mByRel = idx.manifestByRel;
-      kFiles = idx.knownFiles;
-    }
-    const wsCache = workspaceCache || new Map();
-    const structured = extractStructuredFindings(decodedText);
-    executionMeta = structured.executionMeta;
-    declaredSlicesCompleted = structured.declaredSlicesCompleted;
-    hasStructuredFindings = Boolean(structured.parsed);
-    const proseCitations = extractProseCitations(decodedText);
-    const auditValidation = structured.parsed ? validateAuditFindingsV2(structured.parsed, kFiles) : null;
-    findingsCount = auditValidation ? auditValidation.total : 0;
-    validFindingsCount = auditValidation ? auditValidation.validCount : 0;
-    if (!fileTruncated && !hasStructuredFindings && structured.malformedFindingsJson) {
-      contractErrors.push({
-        file: fileName,
-        reason: 'malformed-findings-json',
-        detail: `${fileName}: ${structured.malformedFindingsDetail || 'fenced JSON findings block is malformed'}`,
-      });
-    }
-    if (!fileTruncated && auditValidation && auditValidation.invalidCount > 0) {
-      const sampleErrors = auditValidation.errors.slice(0, 3).join('; ');
-      contractErrors.push({
-        file: fileName,
-        reason: 'invalid-finding-schema',
-        detail: `${fileName}: ${auditValidation.invalidCount} of ${findingsCount} structured JSON findings failed audit-findings-v2 schema validation (${sampleErrors})`,
-      });
-    }
-
-    if (mByRel) {
-      for (const c of [...structured.citations, ...proseCitations]) {
-        const canon = canonicalizeFilePath(c.rawFile, kFiles) || c.rawFile.replace(/\\/g, '/');
-        evaluated.push(evaluateCitation(
-          { ...c, resolvedFile: canon, reportFile: fileName },
-          { manifestByRel: mByRel, rootDir, workspaceCache: wsCache, requireSha: true },
-        ));
-      }
-    }
-
-    if (!fileTruncated && unsatBlocks.length === 0 && !hasStructuredFindings && !structured.malformedFindingsJson && evaluated.length === 0) {
-      contractErrors.push({
-        file: fileName,
-        reason: 'missing-findings-payload',
-        detail: `${fileName}: audit-findings-v2 requires a structured JSON findings payload or anchored citations (or an explicit UNSAT/SPEC_CONFLICT block)`,
-      });
-    }
-  }
+  const vr = verifyReportBytes({
+    rawBuf: readRes.buf,
+    fileName,
+    manifest,
+    manifestByRel,
+    knownFiles,
+    rootDir,
+    workspaceCache,
+    contract: effectiveContract,
+    allowCrlf,
+    allowedSliceFiles,
+    expectedSliceId,
+    strictSchema,
+    detectPartial: true,
+    expectedBinding,
+  });
 
   return {
     file: fileName,
     present: true,
-    bytes: buf.length,
-    sha256: rawSha256,
+    bytes: vr.bytes,
+    sha256: vr.sha256,
     stat: readRes.stat,
-    buf,
-    contract: effectiveContract,
-    citationCheck,
-    complete: !fileTruncated && hygieneErrors.length === 0 && contractErrors.length === 0,
-    truncated: fileTruncated,
-    partial,
-    partialUtf8: false,
-    endMarkerFound: truncation.endMarkerFound,
-    endMarkerAtEnd: truncation.endMarkerAtEnd && !postSentinel.strayPostSentinelBytes && !postSentinel.nonLiteralMarker,
-    malformedReason: fileMalformedReason || (contractErrors[0]?.reason ?? null),
-    hygieneErrors,
-    contractErrors,
-    executionMeta,
-    _declaredSlicesCompleted: declaredSlicesCompleted,
-    hasStructuredFindings,
-    findingsCount,
-    validFindingsCount,
-    unsatBlocks,
-    hasUnsatOrConflict: unsatBlocks.length > 0,
-    checkedSummary,
-    evaluated,
+    buf: readRes.buf,
+    contract: vr.contract,
+    citationCheck: vr.citationCheck,
+    complete: vr.complete,
+    truncated: vr.truncated,
+    partial: vr.partial,
+    partialUtf8: vr.partialUtf8,
+    endMarkerFound: vr.endMarkerFound,
+    endMarkerAtEnd: vr.endMarkerAtEnd,
+    malformedReason: vr.malformedReason,
+    hygieneErrors: vr.hygieneErrors,
+    contractErrors: vr.contractErrors,
+    executionMeta: vr.executionMeta,
+    _declaredSlicesCompleted: vr.declaredSlicesCompleted,
+    hasStructuredFindings: vr.hasStructuredFindings,
+    findingsCount: vr.findingsCount,
+    validFindingsCount: vr.validFindingsCount,
+    unsatBlocks: vr.unsatBlocks,
+    hasUnsatOrConflict: vr.hasUnsatOrConflict,
+    checkedSummary: vr.checkedSummary,
+    evaluated: vr.evaluated,
+    healParsed: vr.healParsed,
   };
 }
 
@@ -2318,6 +2605,7 @@ export function triageDotReportDir({
   maxFileBytes = MAX_REPORT_FILE_BYTES,
   contract = null,
   allowCrlf = false,
+  strictSchema = false,
 }) {
   const effectiveContract = String(contract || manifest?.contract || 'audit-findings-v2').toLowerCase();
   if (!VALID_CONTRACTS.includes(effectiveContract)) {
@@ -2361,6 +2649,7 @@ export function triageDotReportDir({
         ? manifest.slices[idx].sliceId
         : idx + 1;
       const candidatePath = path.join(canonicalReportDir, fileName);
+      const allowedSliceFiles = getAllowedSliceFiles(manifest, idx);
       const sv = verifySliceFileHandle(candidatePath, canonicalReportDir, fileName, {
         maxBytes: maxFileBytes,
         manifest,
@@ -2370,6 +2659,8 @@ export function triageDotReportDir({
         workspaceCache,
         contract: effectiveContract,
         allowCrlf,
+        allowedSliceFiles,
+        strictSchema,
       });
 
       if (!sv.present) {
@@ -2699,10 +2990,12 @@ export function parseArgs(argv) {
     manifest: null,
     root: null,
     contract: null,
+    sliceId: null,
     separateDrift: false,
     allowCrlf: false,
     format: 'markdown',
     strict: false,
+    strictSchema: false,
     help: false,
   };
   let i = 0;
@@ -2719,12 +3012,19 @@ export function parseArgs(argv) {
     if (arg === '-h' || arg === '--help') { opts.help = true; continue; }
     if (arg === '--json') { opts.format = 'json'; continue; }
     if (arg === '--strict') { opts.strict = true; continue; }
+    if (arg === '--strict-schema') { opts.strictSchema = true; continue; }
     if (arg === '--separate-drift') { opts.separateDrift = true; continue; }
     if (arg === '--allow-crlf') { opts.allowCrlf = true; continue; }
     if (arg === '--report') { opts.report = needVal('--report'); continue; }
     if (arg === '--report-dir') { opts.reportDir = needVal('--report-dir'); continue; }
     if (arg === '--manifest') { opts.manifest = needVal('--manifest'); continue; }
     if (arg === '--root') { opts.root = needVal('--root'); continue; }
+    if (arg === '--slice') {
+      const raw = needVal('--slice').trim();
+      if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`Invalid --slice "${raw}". Must be a positive integer.`);
+      opts.sliceId = Number(raw);
+      continue;
+    }
     if (arg === '--contract') {
       const c = needVal('--contract').trim().toLowerCase();
       if (!VALID_CONTRACTS.includes(c)) throw new Error(`Invalid --contract "${c}". Use: ${VALID_CONTRACTS.join(', ')}`);
@@ -2753,12 +3053,14 @@ function usageText() {
     '  --report-dir <dir>    Batch verify all expectedOutputs[] from manifest.json inside local-disk output dir',
     '  --manifest <file>     Staged manifest.json emitted by dot-stage (required; bounded 16 MiB strict UTF-8 read)',
     '  --root <dir>          Optional live workspace root to detect drift since staging (re-redacts when manifest marks redacted)',
+    '  --slice <id>          Optional explicit 1-based slice ID for single-file --report on sharded manifests (cannot conflict with mapped expectedOutputs basename)',
     '  --contract <kind>     audit-findings-v2 (default) | design-md | heal-v2 (defaults to manifest.contract)',
     '  --separate-drift      Exit 3 (DRIFT_ONLY) strictly when every anchor matched its manifest SHA and only workspace drift occurred (all other failures stay exit 2)',
     '  --allow-crlf          Allow CRLF line endings (default: strict LF-only)',
     '  --format <fmt>        markdown (default) | json',
     '  --json                Shorthand for --format json',
     '  --strict              Exit 2 if any report is missing, truncated, malformed, unresolved (UNSAT/SPEC_CONFLICT), or has stale/incomplete/unverified/conflicting anchors',
+    '  --strict-schema       Enforce full audit-findings-v2 schema (opening checked:/not checked: headers, fenced JSON findings only, and execution_meta.slices_completed on single- and multi-slice manifests)',
     '',
     'Exit Codes:',
     '  0  Validation passed (or non-strict report emitted without hard failures)',
@@ -2830,6 +3132,7 @@ export function runCli(argv = process.argv.slice(2)) {
         rootDir: opts.root,
         contract: opts.contract,
         allowCrlf: opts.allowCrlf,
+        strictSchema: opts.strictSchema,
       });
     } else {
       if (!existsSync(opts.report)) throw new Error(`Report file not found: ${opts.report}`);
@@ -2838,6 +3141,7 @@ export function runCli(argv = process.argv.slice(2)) {
         maxBytes: reportCap,
         label: '--report',
         allowSymlink: false,
+        requireSingleLink: true,
       });
       result = triageDotOutput({
         rawBuf: reportFile.buf,
@@ -2846,6 +3150,10 @@ export function runCli(argv = process.argv.slice(2)) {
         rootDir: opts.root,
         contract: opts.contract,
         allowCrlf: opts.allowCrlf,
+        strictSchema: opts.strictSchema,
+        sliceId: opts.sliceId,
+        fileStat: reportFile.stat,
+        fileSha256: reportFile.sha256,
       });
     }
 

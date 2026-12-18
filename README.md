@@ -42,7 +42,7 @@ dot-stage \
 
 2. **Paste `../dot-stage/prompt-sharded.md` into your OpenAI Dots chat**, choose your GPT model/tier in the Dots UI, and let Dots fan out parallel subagents across the slices listed in `manifest.json`. `--delivery local-disk` requires a Dots/host session with read access to `../dot-stage` and write access to the pre-created `../dot-sink`; for attachment-only web chat with no local disk writes, stage with `--delivery cloud-chat`, attach the packs and `manifest.json`, and save replies locally. For deep single-thread work, `--mode persistent --exit-criterion "..."` embeds a prompt stop condition (not a host-side watchdog).
 
-3. **Wait with manifest pinning and verify mechanically on disk.** `dot-watch` verifies `--expected-manifest-sha256`, waits for every expected slice (`>= 3,000 ms` SHA-256 quiescence + `<!-- END_OF_REPORT -->`, default `720 s` soft timeout returning exit `4`), and publishes write-once copies into `--verified-dir`. Continue only after terminal exit `0` (`BATCH_VALID`), then run strict triage on the published copies (`exit 0` valid, `exit 2` hallucinated/tampered, `exit 3` local disk drift):
+3. **Wait with manifest pinning and verify mechanically on disk.** `dot-watch` verifies `--expected-manifest-sha256`, acquires an exclusive `.watch.lock` lease in `--receipt-dir` (required alongside `--verified-dir` for publish mode; returns `WATCH_BUSY` exit `6` if another watcher is active), rejects stray files in the sink (`UNEXPECTED_SINK_ENTRY`), waits for every expected slice (`>= 3,000 ms` SHA-256 quiescence + `<!-- END_OF_REPORT -->`, default `720 s` soft timeout returning exit `4`; add `--wait-all` to defer non-security slice failures until all slices arrive), and publishes write-once copies into `--verified-dir` + `batch-receipt.json` into `--receipt-dir` only after the full batch passes. Continue only after terminal exit `0` (`BATCH_VALID`), then run strict triage on the published copies (`exit 0` valid, `exit 2` hallucinated/tampered, `exit 3` local disk drift):
 
 ```sh
 dot-watch \
@@ -50,6 +50,7 @@ dot-watch \
   --expected-manifest-sha256 <manifestSha256> \
   --report-dir ../dot-sink \
   --verified-dir ../dot-verified \
+  --receipt-dir ../dot-receipts \
   --root ./my-repo \
   --separate-drift
 
@@ -57,7 +58,7 @@ dot-triage \
   --report-dir ../dot-verified \
   --manifest ../dot-stage/manifest.json \
   --root ./my-repo \
-  --strict --separate-drift
+  --strict --strict-schema --separate-drift
 ```
 
 The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:sqlite` with **zero npm runtime dependencies** and no native `node-gyp` builds. It stages explicit files (`--files`), a working-tree delta (`--diff <repo>`, which includes changed tracked files, non-ignored untracked files, and a synthetic unified diff patch when eligible tracked diffs exist — always inspect the staged file list and packs before sharing, or use `--files` for narrow selection), or immutable Git tree blobs (`--git-tree`, the mode that avoids reading the working tree). It screens inputs for common credentials and blocked filenames before writing anything out, optionally tracks manual handoffs in a local SQLite WAL queue and watches a separate report directory, and verifies returned citations and live drift.
@@ -66,10 +67,10 @@ The CLI runs on **Node.js >= 24.15.0** — chosen for unflagged built-in `node:s
 
 Requires **Node.js >= 24.15.0** (Linux, macOS, or Windows). No account, API key, global install, or npm registry access is needed.
 
-Start from a cloned checkout (`cd dot-harness`) or unpack a checksum-verified [v0.1.1 release](https://github.com/Vladimir-Human/dot-harness/releases/tag/v0.1.1) tarball into an empty temporary directory after checking `SHA256SUMS.txt`:
+Start from a cloned checkout (`cd dot-harness`) or unpack a checksum-verified [v0.2.0 release](https://github.com/Vladimir-Human/dot-harness/releases/tag/v0.2.0) tarball into an empty temporary directory after checking `SHA256SUMS.txt`:
 
 ```sh
-tar -xf ./vladimir-human-dot-harness-0.1.1.tgz
+tar -xf ./vladimir-human-dot-harness-0.2.0.tgz
 cd package
 node bin/dot-harness.mjs --version
 ```
@@ -180,16 +181,16 @@ Remove the `./demo-roundtrip` and `./demo-pack` directories created in this sess
 
 ### Optional global install
 
-To place `dot-harness`, `dot-stage`, `dot-queue`, `dot-watch`, and `dot-triage` on your `PATH`, choose either the checksum-verified release tarball (to verify the packed archive bytes against `SHA256SUMS.txt`) or a GitHub source install (requires network access; `#v0.1.1` is a convenience lookup because Git tags can move — for a fixed source revision use a verified full 40-hex commit SHA, which pins source commits rather than the separately built `.tgz` archive bytes):
+To place `dot-harness`, `dot-stage`, `dot-queue`, `dot-watch`, and `dot-triage` on your `PATH`, choose either the checksum-verified release tarball (to verify the packed archive bytes against `SHA256SUMS.txt`) or a GitHub source install (requires network access; `#v0.2.0` is a convenience lookup because Git tags can move — for a fixed source revision use a verified full 40-hex commit SHA, which pins source commits rather than the separately built `.tgz` archive bytes):
 
 ```sh
 # Offline from the directory holding the verified .tgz
-# (if you are still inside package/, use ../vladimir-human-dot-harness-0.1.1.tgz):
+# (if you are still inside package/, use ../vladimir-human-dot-harness-0.2.0.tgz):
 npm install -g --offline --ignore-scripts --no-audit --no-fund \
-  ./vladimir-human-dot-harness-0.1.1.tgz
+  ./vladimir-human-dot-harness-0.2.0.tgz
 
-# Convenience lookup by tag from GitHub (network; for a fixed source pin, replace #v0.1.1 with #<40-hex-commit-sha>):
-npm install -g github:Vladimir-Human/dot-harness#v0.1.1
+# Convenience lookup by tag from GitHub (network; for a fixed source pin, replace #v0.2.0 with #<40-hex-commit-sha>):
+npm install -g github:Vladimir-Human/dot-harness#v0.2.0
 
 dot-harness --version
 ```
@@ -222,10 +223,10 @@ The unified `dot-harness` binary (`./bin/dot-harness.mjs`) dispatches `stage`, `
 
 | Command | Shorthand | What it does |
 |---|---|---|
-| `dot-harness stage` | `dot-stage` | Stages `--files`, `--diff <repo>`, or `--git-tree <oid>` into numbered packs, `manifest.json`, and `prompt-<mode>.md` (`--compact-prompt` keeps prompts `<= 4,096` UTF-8 bytes) inside an empty or fresh `--out`. Screens inputs for common secrets (failing closed exit `2` by default; opt-in `--redact` scrubs content matches without overriding built-in blocked filenames). Optional `--deny-glob` and `--needle-file` guard private test pools with zero echo; when `--needle-file` is passed, emits a manifest-bound `witness-receipt.json`. |
-| `dot-harness queue` | `dot-queue` | Optional single-writer local SQLite WAL queue (`init`, `enqueue`, `pop-burst`, `stage`, `permit`, `receipt`, `ack`, `status`, `pause`, `resume`, `cancel`, `gc --dry-run`). Enforces manifest-bound witness receipts on protected repair jobs and records `SEND_INTENT` before manual handoff. |
-| `dot-harness watch` | `dot-watch` | Optional read-only sink watcher (`fs.watch` + 5 s fallback scan). Opens handles with `O_NOFOLLOW` on POSIX plus `nlink === 1` and pre/post `(dev, ino, size)` checks, enforces `>= 3,000 ms` SHA-256 quiescence in publish mode, and writes exclusive verified copies from memory into `--verified-dir`. On a change detected between settlement and final batch verification, attempts to revoke any verified copy written by that attempt and exits `2` (never consume copies on non-zero exit or non-empty `revocationErrors`). |
-| `dot-harness triage` | `dot-triage` | Verifies report framing (`audit-findings-v2` strict manifest anchors, `design-md` manifest anchors when present, `heal-v2` envelope-only), literal trailing `<!-- END_OF_REPORT -->`, `file:line` citations and SHA-256 anchors against `manifest.json`, separates `deliveryOk` from `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`), and isolates live workspace drift via `--separate-drift` when `--root` is supplied. |
+| `dot-harness stage` | `dot-stage` | Stages `--files`, `--diff <repo>`, or `--git-tree <oid>` into numbered packs, `manifest.json`, and `prompt-<mode>.md` (`--compact-prompt` keeps prompts `<= 4,096` UTF-8 bytes; optional `--requested-model <id>` records the requested model in manifest/prompt headers) inside an empty or fresh `--out`. Screens inputs for common secrets (failing closed exit `2` by default; opt-in `--redact` scrubs content matches without overriding built-in blocked filenames). Optional `--deny-glob` and `--needle-file` run a raw-buffer multiline + unified-diff-hunk Witness Firewall with zero echo (mandatory for `--contract heal-v2`, emitting a manifest-bound `witness-receipt.json`). |
+| `dot-harness queue` | `dot-queue` | Optional single-writer local SQLite WAL queue (`init`, `enqueue`, `pop-burst`, `stage [--stage-dir <dir>]`, `permit`, `receipt [--slice-digests-file <file.json>] [--receipt-file <batch-receipt.json> \| --manual-reconcile [--actor <name>]]`, `ack`, `status`, `pause`, `resume`, `cancel`, `gc --dry-run`). Enforces width-aware in-flight caps, auto-expires stale pre-send attempts, verifies manifest-bound witness receipts on `heal-v2` jobs across all tiers, validates `batch_valid` against trusted `dot-watch` receipts, and records `SEND_INTENT` before manual handoff. |
+| `dot-harness watch` | `dot-watch` | Optional read-only sink watcher (`fs.watch` + 5 s fallback scan). Acquires an exclusive `.watch.lock` lease in `--receipt-dir` (`WATCH_BUSY` exit `6`, dead-PID reclaim, crash-restart adoption), rejects stray sink entries (`UNEXPECTED_SINK_ENTRY`), opens handles with `O_NOFOLLOW` on POSIX plus `nlink === 1` and pre/post `(dev, ino, size)` checks, enforces `>= 3,000 ms` SHA-256 quiescence in publish mode (`--verified-dir` requires `--receipt-dir`), supports opt-in `--wait-all` and `--strict-schema`, and publishes exclusive verified copies from memory only after the full batch passes (revoking copies and exiting `2` on mutation). |
+| `dot-harness triage` | `dot-triage` | Verifies report framing (`audit-findings-v2` strict manifest anchors + optional `--strict-schema` for opening `checked:`/`not checked:` headers, fenced-JSON-only findings, and `execution_meta.slices_completed`, `design-md` manifest anchors when present, `heal-v2` canonical strict grammar via `lib/heal-v2.mjs`), literal trailing `<!-- END_OF_REPORT -->`, per-slice `allowedSliceFiles` ownership (`--slice` or mapped filename), `file:line` citations and SHA-256 anchors against `manifest.json`, separates `deliveryOk` from `taskDisposition` (`RESOLVED`, `UNSAT_OR_CONFLICT`, `NOT_EVALUATED`), and isolates live workspace drift via `--separate-drift` when `--root` is supplied. |
 
 `dot-triage` checks line bounds and the full-file SHA-256 against the staged manifest (note that `files[].lines` is `0` for empty 0-byte files and uses `split('\n').length` for non-empty files, so a non-empty file ending with LF includes a terminal empty coordinate that downstream annotation tools should skip). It intentionally enforces fail-closed line + SHA-256 matching rather than fuzzy `tree-sitter` re-anchoring: exit `3` (`DRIFT_ONLY`) refuses to silently slide an old finding onto modified logic where the bug may have moved or disappeared.
 
@@ -239,7 +240,7 @@ Only the first committed `SEALED -> SEND_INTENT` transition returns `sendAllowed
 | `3` | Pure workspace drift only (`DRIFT_ONLY`, requires `--separate-drift` + `--root`). | Citations matched the original snapshot; compare against the modified working tree or re-stage. |
 | `4` | Partial arrival, missing slices under `--once`, or watcher soft deadline (`--timeout-sec`). | Wait for remaining outputs or investigate the incomplete batch; do not acknowledge it as complete. |
 | `5` | `UNKNOWN_DELIVERY` or unconfirmed `SEND_INTENT` permit replay in `dot-queue` (`sendAllowed: false`). | Inspect the original handoff and sink; record a receipt and never auto-resend. |
-| `6` | Queue hold (`HOLD`) in `dot-queue pop-burst` (paused, empty, backpressure, busy slot, or unmet `requiredWidth`). | Check `dot-queue status` and wait for capacity, backlog drain, or resume. |
+| `6` | Queue hold (`HOLD`) in `dot-queue pop-burst` (paused, empty, backpressure, busy slot, or unmet `requiredWidth`), or active watcher lock contention (`WATCH_BUSY`) in `dot-watch`. | Check `dot-queue status` or active `.watch.lock` holder and wait for capacity, backlog drain, or resume. |
 
 ## Agent skill and host integration
 
@@ -286,8 +287,8 @@ npx skills add Vladimir-Human/dot-harness
 
 - **Clipboard egress (`--clip`):** Clipboard copying is opt-in and off by default. `dot-harness` never clears the clipboard afterward; OS clipboard history, cloud sync, or other desktop applications running as your user can retain or read the prompt. Leave `--clip` off whenever clipboard history crosses a trust boundary.
 - **Heuristic screening limits:** `dot-stage` blocks common secret patterns and credential filenames, and optional `--deny-glob` / `--needle-file` guard known protected files and test vectors, but no regex scanner proves a pack is safe to disclose. Pair `dot-stage` with dedicated pre-stage secret scanners such as `gitleaks` or `trufflehog` on sensitive repositories, and inspect staged files before sharing.
-- **Bounded arrival snapshot check, not remote authorship:** `dot-watch` performs a bounded check over observed snapshots during watching (`O_NOFOLLOW` on POSIX, best-effort pre-open/post-open checks on Windows, `nlink === 1`), enforcing `>= 3,000 ms` SHA-256 quiescence in **publish mode** (`--verified-dir` and/or `--receipt-dir`). `--once` performs a single point-in-time inspection with no stability window and no publication, and receipt-only mode (`--receipt-dir` without `--verified-dir`) writes JSON receipts without copying report files. To obtain a verified snapshot independent of later sink edits, pass `--verified-dir`, require final batch verification to succeed, and consume from `--verified-dir` (re-verifying its recorded SHA-256 digest on deferred reads). Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status. Neither `dot-watch` nor `dot-triage` can cryptographically prove which remote model or account wrote the bytes.
-- **Contract scope:** Contract modes differ by design (`design-md` validates envelope and any manifest anchors present; `heal-v2` validates envelope structure, not patch correctness; valid empty `{"findings": []}` audits pass `--strict`); `dot-harness` verifies anchors and framing, not reasoning, authorship, or claim truth.
+- **Bounded arrival snapshot check, not remote authorship:** `dot-watch` performs a bounded check over observed snapshots during watching (`O_NOFOLLOW` on POSIX, best-effort pre-open/post-open checks on Windows, `nlink === 1`), enforcing `>= 3,000 ms` SHA-256 quiescence in **publish mode** (`--receipt-dir`, plus optional `--verified-dir` which requires `--receipt-dir` for the `.watch.lock` lease and terminal `batch-receipt.json`). `--once` performs a single point-in-time inspection with no stability window and no publication, and receipt-only mode (`--receipt-dir` without `--verified-dir`) writes JSON receipts without copying report files. To obtain a verified snapshot independent of later sink edits, pass both `--verified-dir` and `--receipt-dir`, require final batch verification to succeed, and consume from `--verified-dir` (re-verifying its recorded SHA-256 digest on deferred reads). Once `dot-watch` exits, later edits in the mutable sink cannot change its prior exit status. Neither `dot-watch` nor `dot-triage` can cryptographically prove which remote model or account wrote the bytes.
+- **Contract scope:** Contract modes differ by design (`design-md` validates envelope and any manifest anchors present; `heal-v2` validates strict 2-block framing, binding fields, and candidate markers via `lib/heal-v2.mjs`, not patch correctness; valid empty `{"findings": []}` audits pass `--strict`); `dot-harness` verifies anchors and framing, not reasoning, authorship, or claim truth.
 - **Single-user host boundary:** All commands run as the invoking OS user. Another process running as the same user or root/administrator can alter both the control plane and the sink.
 
 See [docs/protocol.md](docs/protocol.md) for the wire format, contract schemas, and state-machine specification, and [SECURITY.md](SECURITY.md) for vulnerability reporting.

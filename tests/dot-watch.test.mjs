@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,7 +73,6 @@ test('clean arrival settles to exit 0, writes zero sidecars, pins --expected-man
   const aMeta = fx.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
   const reportContent = `checked: ${aMeta.rel}\nnot checked: none\nSee \`${aMeta.rel}:1\` (sha256=${aMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
   writeFileSync(path.join(fx.reportDir, 'slice-1.md'), reportContent, 'utf8');
-  writeFileSync(path.join(fx.reportDir, 'stray-note.txt'), 'unexpected stray file\n', 'utf8');
 
   // --expected-manifest-sha256 mismatch -> exit 2 immediately!
   const badPin = await watchDotBurst({
@@ -187,8 +187,8 @@ test('clean arrival settles to exit 0, writes zero sidecars, pins --expected-man
   });
   assert.equal(res.exitCode, 0, JSON.stringify(res));
   assert.equal(res.published, true);
-  assert.deepEqual(res.unexpectedFiles, ['stray-note.txt']);
-  assert.deepEqual(readdirSync(fx.reportDir).sort(), ['slice-1.md', 'stray-note.txt']);
+  assert.deepEqual(res.unexpectedFiles, []);
+  assert.deepEqual(readdirSync(fx.reportDir).sort(), ['slice-1.md']);
   assert.equal(readFileSync(path.join(fx.verifiedDir, 'slice-1.md'), 'utf8'), reportContent);
 
   // Re-running with DISTINCT valid incoming bytes into the SAME verifiedDir MUST refuse (wx) AND leave the original verified copy untouched!
@@ -207,7 +207,8 @@ test('clean arrival settles to exit 0, writes zero sidecars, pins --expected-man
     timeoutSec: 5,
   });
   assert.equal(rerunRes.exitCode, 2);
-  assert.ok(rerunRes.hardFailures.some((h) => h.reason === 'verified-copy-already-exists'));
+  assert.equal(rerunRes.reason, 'RECONCILE_REQUIRED');
+  assert.ok(rerunRes.hardFailures.some((h) => h.reason === 'reconcile-required'));
   assert.equal(readFileSync(path.join(fx.verifiedDir, 'slice-1.md'), 'utf8'), reportContent);
   assert.equal(statSync(path.join(fx.verifiedDir, 'slice-1.md'), { bigint: true }).ino, origVerifiedStat.ino);
 });
@@ -237,18 +238,16 @@ test('final-batch mutation (valid A -> mutated valid B via onBeforeFinalBatch) e
     },
   });
 
-  assert.equal(sawVerifiedBeforeMutate, true, 'Verified copy must exist before final-batch mutation');
+  assert.equal(sawVerifiedBeforeMutate, false, 'SB-P2-2: verified copy MUST NOT be published before final batch gate passes');
   assert.equal(res.exitCode, 2, `Final-batch mutation MUST terminate exit 2 (never reschedule or exit 4), got ${JSON.stringify(res)}`);
   assert.equal(res.reason, 'SLICE_MUTATED_DURING_BATCH');
-  assert.equal(existsSync(path.join(fx.verifiedDir, 'slice-1.md')), false, 'Stale verified copy MUST be unlinked');
-  const sliceReceipt = JSON.parse(readFileSync(path.join(fx.receiptDir, 'slice-slice-1.md.json'), 'utf8'));
-  assert.equal(sliceReceipt.result, 'REVOKED_MUTATED');
+  assert.equal(existsSync(path.join(fx.verifiedDir, 'slice-1.md')), false, 'Stale verified copy MUST NOT exist');
   const batchReceipt = JSON.parse(readFileSync(path.join(fx.receiptDir, 'batch-receipt.json'), 'utf8'));
   assert.equal(batchReceipt.exitCode, 2);
   assert.equal(batchReceipt.reason, 'SLICE_MUTATED_DURING_BATCH');
 
-  // Deleting the verified copy externally before final batch commit MUST fail closed exit 2 (VERIFIED_COPY_TAMPERED)!
-  const fxDel = makeFixture('verified-copy-deleted');
+  // Planting a raced file at verifiedDir before final batch commit MUST fail closed exit 2 without overwriting it!
+  const fxDel = makeFixture('verified-copy-raced');
   const dm = fxDel.staged.manifest.files[0];
   writeFileSync(
     path.join(fxDel.reportDir, 'slice-1.md'),
@@ -266,18 +265,20 @@ test('final-batch mutation (valid A -> mutated valid B via onBeforeFinalBatch) e
     allowShortSettle: true,
     timeoutSec: 5,
     onBeforeFinalBatch: ({ verifiedDir }) => {
-      rmSync(path.join(verifiedDir, 'slice-1.md'), { force: true });
+      mkdirSync(verifiedDir, { recursive: true });
+      writeFileSync(path.join(verifiedDir, 'slice-1.md'), 'raced foreign verified copy\n', 'utf8');
     },
   });
   assert.equal(delRes.exitCode, 2);
-  assert.equal(delRes.reason, 'VERIFIED_COPY_TAMPERED');
+  assert.ok(delRes.hardFailures.some((h) => h.reason === 'verified-copy-already-exists'));
+  assert.equal(readFileSync(path.join(fxDel.verifiedDir, 'slice-1.md'), 'utf8'), 'raced foreign verified copy\n');
 
-  // Late terminal batch receipt write failure (injected AFTER verified copy is written!) MUST revoke verified copy (published=false, exitCode=2)!
+  // Late terminal batch receipt write failure (injected right before commit!) MUST revoke the just-written verified copy under held lease (published=false, exitCode=2)!
   const fxBadRec = makeFixture('receipt-write-fail-revokes');
   const bm = fxBadRec.staged.manifest.files[0];
   const badRecBody = `checked: ${bm.rel}\nnot checked: none\nSee \`${bm.rel}:1\` (sha256=${bm.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
   writeFileSync(path.join(fxBadRec.reportDir, 'slice-1.md'), badRecBody, 'utf8');
-  let sawVerifiedBeforeReceiptFail = false;
+  let sawVerifiedBeforeReceiptFail = true;
   const badRecRes = await watchDotBurst({
     manifestPath: fxBadRec.staged.manifestPath,
     reportDir: fxBadRec.reportDir,
@@ -290,13 +291,14 @@ test('final-batch mutation (valid A -> mutated valid B via onBeforeFinalBatch) e
     timeoutSec: 5,
     onBeforeFinalBatch: ({ verifiedDir }) => {
       const vPath = path.join(verifiedDir, 'slice-1.md');
-      sawVerifiedBeforeReceiptFail = existsSync(vPath) && readFileSync(vPath, 'utf8') === badRecBody;
+      sawVerifiedBeforeReceiptFail = existsSync(vPath);
       mkdirSync(path.join(fxBadRec.receiptDir, 'batch-receipt.json'), { recursive: true });
     },
   });
-  assert.equal(sawVerifiedBeforeReceiptFail, true, 'Verified copy must have been published before late terminal receipt write failure');
+  assert.equal(sawVerifiedBeforeReceiptFail, false, 'SB-P2-2: verified copy must NOT exist prior to final batch commit');
   assert.equal(badRecRes.exitCode, 2);
   assert.equal(badRecRes.published, false);
+  assert.equal(existsSync(path.join(fxBadRec.verifiedDir, 'slice-1.md')), false, 'Revocation on batch-receipt write error must clean up owned verified copy');
   assert.ok(
     badRecRes.hardFailures.some((h) => /receipt/i.test(String(h.reason || h.detail || ''))),
     `Expected terminal receipt write diagnostic, got ${JSON.stringify(badRecRes.hardFailures)}`,
@@ -536,11 +538,12 @@ test('handles transient file locks (portable Windows PowerShell fallback + persi
   assert.equal(permRes.exitCode, 2);
   assert.ok(permRes.hardFailures.some((h) => h.reason === 'persistent-file-lock'));
 
-  // 2b. Transient lock on an ALREADY-PUBLISHED slice (in a 2-slice batch) suspends readiness and resumes cleanly without false REVOKED_MUTATED!
+  // 2b. Transient lock on an ALREADY-SETTLED slice (in a 2-slice batch) suspends readiness and resumes cleanly without false REVOKED_MUTATED!
   const fxPubLock = makeFixture('published-slice-transient-lock', { slices: 2 });
   const pm0 = fxPubLock.staged.manifest.files[0];
   const pm1 = fxPubLock.staged.manifest.files[1];
   writeFileSync(path.join(fxPubLock.reportDir, 'slice-1.md'), `checked: ${pm0.rel}\nnot checked: none\nSee \`${pm0.rel}:1\` (sha256=${pm0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`, 'utf8');
+  let slice1SeenCount = 0;
   let slice1LockInjected = false;
   let slice2Written = false;
   const pubLockRes = await watchDotBurst({
@@ -554,14 +557,17 @@ test('handles transient file locks (portable Windows PowerShell fallback + persi
     allowShortSettle: true,
     timeoutSec: 5,
     sliceVerifier(candidatePath, canonicalDir, fileName, opts) {
-      if (fileName === 'slice-1.md' && existsSync(path.join(fxPubLock.verifiedDir, 'slice-1.md')) && !slice1LockInjected) {
-        slice1LockInjected = true;
-        return {
-          file: fileName, present: true, complete: false, truncated: true, partial: true,
-          transientLock: true, transientWrite: false, lockCode: 'EBUSY',
-          malformedReason: 'file-locked', hygieneErrors: [{ file: fileName, reason: 'file-locked', detail: 'Transient EBUSY on published slice' }],
-          contractErrors: [], findingsCount: 0, validFindingsCount: 0, unsatBlocks: [], hasUnsatOrConflict: false, evaluated: [],
-        };
+      if (fileName === 'slice-1.md') {
+        slice1SeenCount += 1;
+        if (slice1SeenCount >= 5 && !slice1LockInjected) {
+          slice1LockInjected = true;
+          return {
+            file: fileName, present: true, complete: false, truncated: true, partial: true,
+            transientLock: true, transientWrite: false, lockCode: 'EBUSY',
+            malformedReason: 'file-locked', hygieneErrors: [{ file: fileName, reason: 'file-locked', detail: 'Transient EBUSY on settled slice' }],
+            contractErrors: [], findingsCount: 0, validFindingsCount: 0, unsatBlocks: [], hasUnsatOrConflict: false, evaluated: [],
+          };
+        }
       }
       if (fileName === 'slice-2.md' && slice1LockInjected && !slice2Written) {
         slice2Written = true;
@@ -663,4 +669,431 @@ test('handles transient file locks (portable Windows PowerShell fallback + persi
       }
     }
   }
+});
+
+test('DOT-11/DOT-12 regressions: WATCHDOG_TIMEOUT revokes partial verified copies for clean retry, and --manifest dir overlap fails closed exit 2', async () => {
+  // [DOT-11] Multi-slice WATCHDOG_TIMEOUT revokes partial slice-1 verified copy so subsequent retry succeeds exit 0!
+  const fxPartial = makeFixture('dot11-partial-timeout-retry', { slices: 2 });
+  const m0 = fxPartial.staged.manifest.files[0];
+  const m1 = fxPartial.staged.manifest.files[1];
+  const body1 = `checked: ${m0.rel}\nnot checked: none\nSee \`${m0.rel}:1\` (sha256=${m0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const body2 = `checked: ${m1.rel}\nnot checked: none\nSee \`${m1.rel}:1\` (sha256=${m1.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxPartial.reportDir, 'slice-1.md'), body1, 'utf8');
+
+  const firstRun = await watchDotBurst({
+    manifestPath: fxPartial.staged.manifestPath,
+    reportDir: fxPartial.reportDir,
+    receiptDir: fxPartial.receiptDir,
+    verifiedDir: fxPartial.verifiedDir,
+    rootDir: fxPartial.repo,
+    scanMs: 25,
+    settleMs: 60,
+    allowShortSettle: true,
+    timeoutSec: 0.25,
+  });
+  assert.equal(firstRun.exitCode, 4, JSON.stringify(firstRun));
+  assert.equal(firstRun.reason, 'WATCHDOG_TIMEOUT');
+  assert.equal(firstRun.published, false);
+  assert.deepEqual(firstRun.publishedSlices, []);
+  assert.equal(existsSync(path.join(fxPartial.verifiedDir, 'slice-1.md')), false, 'SB-P2-2: Partial verified copy must NEVER be written before full batch passes');
+
+  // Now slice-2 arrives -> re-running watchDotBurst on the SAME verifiedDir MUST succeed exit 0 (no verified-copy-exists)!
+  writeFileSync(path.join(fxPartial.reportDir, 'slice-2.md'), body2, 'utf8');
+  const retryRun = await watchDotBurst({
+    manifestPath: fxPartial.staged.manifestPath,
+    reportDir: fxPartial.reportDir,
+    receiptDir: fxPartial.receiptDir,
+    verifiedDir: fxPartial.verifiedDir,
+    rootDir: fxPartial.repo,
+    scanMs: 25,
+    settleMs: 60,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(retryRun.exitCode, 0, JSON.stringify(retryRun));
+  assert.equal(retryRun.reason, 'BATCH_VALID');
+  assert.equal(retryRun.published, true);
+  assert.equal(readFileSync(path.join(fxPartial.verifiedDir, 'slice-1.md'), 'utf8'), body1);
+  assert.equal(readFileSync(path.join(fxPartial.verifiedDir, 'slice-2.md'), 'utf8'), body2);
+
+  // [DOT-12] --manifest parent dir overlapping --report-dir, --receipt-dir, or --verified-dir fails closed exit 2 (MANIFEST_DIR_OVERLAP)!
+  const fxOverlap = makeFixture('dot12-manifest-overlap');
+  const stageDir = path.dirname(fxOverlap.staged.manifestPath);
+  for (const [label, opts] of [
+    ['report-equals-stage', { reportDir: stageDir }],
+    ['receipt-equals-stage', { reportDir: fxOverlap.reportDir, receiptDir: stageDir }],
+    ['verified-equals-stage', { reportDir: fxOverlap.reportDir, verifiedDir: stageDir }],
+    ['verified-inside-stage', { reportDir: fxOverlap.reportDir, verifiedDir: path.join(stageDir, 'sub-v') }],
+  ]) {
+    const ovRes = await watchDotBurst({
+      manifestPath: fxOverlap.staged.manifestPath,
+      rootDir: fxOverlap.repo,
+      once: true,
+      ...opts,
+    });
+    assert.equal(ovRes.exitCode, 2, `${label}: ${JSON.stringify(ovRes)}`);
+    assert.equal(ovRes.reason, 'MANIFEST_DIR_OVERLAP', `${label}: ${JSON.stringify(ovRes)}`);
+  }
+});
+
+test('Wave-2 regressions (M2-S1-P2-06, sliceDigests, --wait-all): SLICE_OBSERVED_NO_COPY without --verified-dir, batch-receipt sliceDigests, and opt-in --wait-all', async () => {
+  // [M2-S1-P2-06] --receipt-dir WITHOUT --verified-dir emits SLICE_OBSERVED_NO_COPY (never SLICE_READY with verifiedCopyPath: null).
+  const fxNoCopy = makeFixture('w2-no-verified-dir');
+  const m0 = fxNoCopy.staged.manifest.files[0];
+  const okBody = `checked: ${m0.rel}\nnot checked: none\nSee \`${m0.rel}:1\` (sha256=${m0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxNoCopy.reportDir, 'slice-1.md'), okBody, 'utf8');
+
+  const noCopyRes = await watchDotBurst({
+    manifestPath: fxNoCopy.staged.manifestPath,
+    reportDir: fxNoCopy.reportDir,
+    receiptDir: fxNoCopy.receiptDir,
+    verifiedDir: null,
+    rootDir: fxNoCopy.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(noCopyRes.exitCode, 0, JSON.stringify(noCopyRes));
+  const sliceRec = JSON.parse(readFileSync(path.join(fxNoCopy.receiptDir, 'slice-slice-1.md.json'), 'utf8'));
+  assert.equal(sliceRec.result, 'SLICE_OBSERVED_NO_COPY');
+  assert.equal(sliceRec.verifiedCopyPath, null);
+  const batchRec = JSON.parse(readFileSync(path.join(fxNoCopy.receiptDir, 'batch-receipt.json'), 'utf8'));
+  assert.equal(batchRec.sliceDigests['slice-1.md'], sliceRec.sha256);
+
+  // [Bonus --wait-all] Defers non-security contract failure (missing-sha256) on slice-1 until slice-2 arrives, then fails closed exit 2 revoking slice-2 verified copy.
+  const fxWait = makeFixture('w2-wait-all', { slices: 2 });
+  const wm0 = fxWait.staged.manifest.files[0];
+  const wm1 = fxWait.staged.manifest.files[1];
+  const badShaSlice1 = `checked: ${wm0.rel}\nnot checked: none\nSee \`${wm0.rel}:1\` without sha.\n${END_OF_REPORT_MARKER}\n`;
+  const goodSlice2 = `checked: ${wm1.rel}\nnot checked: none\nSee \`${wm1.rel}:1\` (sha256=${wm1.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxWait.reportDir, 'slice-1.md'), badShaSlice1, 'utf8');
+
+  // Default waitAll=false fails fast immediately while slice-2 is still MISSING.
+  const failFastRes = await watchDotBurst({
+    manifestPath: fxWait.staged.manifestPath,
+    reportDir: fxWait.reportDir,
+    rootDir: fxWait.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(failFastRes.exitCode, 2);
+  assert.equal(failFastRes.sliceStates['slice-2.md'].state, 'MISSING');
+
+  // waitAll=true waits for slice-2 to arrive and settle, then exits 2 revoking slice-2's partial verified copy!
+  const writeTimer = setTimeout(() => {
+    writeFileSync(path.join(fxWait.reportDir, 'slice-2.md'), goodSlice2, 'utf8');
+  }, 140);
+  let waitAllRes;
+  try {
+    waitAllRes = await watchDotBurst({
+      manifestPath: fxWait.staged.manifestPath,
+      reportDir: fxWait.reportDir,
+      receiptDir: fxWait.receiptDir,
+      verifiedDir: fxWait.verifiedDir,
+      rootDir: fxWait.repo,
+      scanMs: 25,
+      settleMs: 50,
+      allowShortSettle: true,
+      waitAll: true,
+      timeoutSec: 5,
+    });
+  } finally {
+    clearTimeout(writeTimer);
+  }
+  assert.equal(waitAllRes.exitCode, 2, JSON.stringify(waitAllRes));
+  assert.equal(waitAllRes.waitedForAllSlices, true);
+  assert.equal(waitAllRes.sliceStates['slice-1.md'].state, 'FAILED_DEFERRED');
+  assert.equal(waitAllRes.sliceStates['slice-2.md'].state, 'SLICE_READY');
+  assert.equal(waitAllRes.published, false);
+  assert.equal(existsSync(path.join(fxWait.verifiedDir, 'slice-2.md')), false, 'slice-2 verified copy must be revoked on final exit 2');
+
+  // Security/BOM failure STILL fails fast immediately even under waitAll=true!
+  const fxWaitBom = makeFixture('w2-wait-all-bom', { slices: 2 });
+  writeFileSync(path.join(fxWaitBom.reportDir, 'slice-1.md'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(goodSlice2, 'utf8')]));
+  const bomRes = await watchDotBurst({
+    manifestPath: fxWaitBom.staged.manifestPath,
+    reportDir: fxWaitBom.reportDir,
+    rootDir: fxWaitBom.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    waitAll: true,
+    timeoutSec: 5,
+  });
+  assert.equal(bomRes.exitCode, 2);
+  assert.equal(bomRes.sliceStates['slice-2.md'].state, 'MISSING', 'BOM must still fail fast without waiting');
+});
+
+test('Wave-3 regression (W-01): atomic .watch.lock lease returns WATCH_BUSY (exit 6), dead-PID lock is reclaimed, and crash-restart adopts valid prior verified copy or fails RECONCILE_REQUIRED on mismatch', async () => {
+  // 1) Concurrent watcher on the same receiptDir returns exit 6 WATCH_BUSY!
+  const fxBusy = makeFixture('w3-watch-busy', { slices: 2 });
+  const p1 = watchDotBurst({
+    manifestPath: fxBusy.staged.manifestPath,
+    reportDir: fxBusy.reportDir,
+    receiptDir: fxBusy.receiptDir,
+    verifiedDir: fxBusy.verifiedDir,
+    rootDir: fxBusy.repo,
+    scanMs: 30,
+    settleMs: 60,
+    allowShortSettle: true,
+    timeoutSec: 0.35,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const p2Res = await watchDotBurst({
+    manifestPath: fxBusy.staged.manifestPath,
+    reportDir: fxBusy.reportDir,
+    receiptDir: fxBusy.receiptDir,
+    verifiedDir: fxBusy.verifiedDir,
+    rootDir: fxBusy.repo,
+    scanMs: 30,
+    settleMs: 60,
+    allowShortSettle: true,
+    timeoutSec: 1,
+  });
+  assert.equal(p2Res.exitCode, 6, JSON.stringify(p2Res));
+  assert.equal(p2Res.reason, 'WATCH_BUSY');
+  await p1;
+  assert.equal(existsSync(path.join(fxBusy.receiptDir, '.watch.lock')), false, '.watch.lock must be released after exit');
+
+  // 2) SB-P2-2: Simulated crash leaving orphan slice-1 + SLICE_READY without committed batch-receipt.json + dead-PID .watch.lock
+  // MUST reclaim dead lock and fail closed exit 2 RECONCILE_REQUIRED (never silently adopt uncommitted partial state)!
+  const fxCrash = makeFixture('w3-crash-adopt', { slices: 2 });
+  const m0 = fxCrash.staged.manifest.files[0];
+  const m1 = fxCrash.staged.manifest.files[1];
+  const body1 = `checked: ${m0.rel}\nnot checked: none\nSee \`${m0.rel}:1\` (sha256=${m0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const body2 = `checked: ${m1.rel}\nnot checked: none\nSee \`${m1.rel}:1\` (sha256=${m1.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const sha1 = createHash('sha256').update(Buffer.from(body1, 'utf8')).digest('hex');
+  const sha2 = createHash('sha256').update(Buffer.from(body2, 'utf8')).digest('hex');
+
+  mkdirSync(fxCrash.receiptDir, { recursive: true });
+  mkdirSync(fxCrash.verifiedDir, { recursive: true });
+  writeFileSync(path.join(fxCrash.reportDir, 'slice-1.md'), body1, 'utf8');
+  writeFileSync(path.join(fxCrash.verifiedDir, 'slice-1.md'), body1, 'utf8');
+  writeFileSync(path.join(fxCrash.receiptDir, 'slice-slice-1.md.json'), JSON.stringify({
+    attemptId: fxCrash.staged.manifest.attemptId || null,
+    burstId: fxCrash.staged.manifest.burstId || null,
+    sliceId: 1,
+    file: 'slice-1.md',
+    manifestSha256: fxCrash.staged.manifestSha256,
+    bytes: Buffer.byteLength(body1, 'utf8'),
+    sha256: sha1,
+    validatorVersion: 'v1',
+    contract: 'audit-findings-v2',
+    result: 'SLICE_READY',
+    verifiedCopyPath: path.join(fxCrash.verifiedDir, 'slice-1.md'),
+  }, null, 2), 'utf8');
+  // Plant a stale dead-PID .watch.lock from the simulated SIGKILL'd process.
+  writeFileSync(path.join(fxCrash.receiptDir, '.watch.lock'), JSON.stringify({ pid: 99999999, token: 'dead-crash', createdAt: new Date().toISOString() }), 'utf8');
+
+  writeFileSync(path.join(fxCrash.reportDir, 'slice-2.md'), body2, 'utf8');
+  const orphanRes = await watchDotBurst({
+    manifestPath: fxCrash.staged.manifestPath,
+    reportDir: fxCrash.reportDir,
+    receiptDir: fxCrash.receiptDir,
+    verifiedDir: fxCrash.verifiedDir,
+    rootDir: fxCrash.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(orphanRes.exitCode, 2, JSON.stringify(orphanRes));
+  assert.equal(orphanRes.reason, 'RECONCILE_REQUIRED');
+  assert.equal(existsSync(path.join(fxCrash.receiptDir, '.watch.lock')), false, 'Dead lock must be reclaimed and released');
+
+  // 2b) Complete matching committed BATCH_VALID set IS safely re-verified and reused (exit 0)!
+  const fxReuse = makeFixture('w4-committed-reuse', { slices: 2 });
+  const rm0 = fxReuse.staged.manifest.files[0];
+  const rm1 = fxReuse.staged.manifest.files[1];
+  const rBody1 = `checked: ${rm0.rel}\nnot checked: none\nSee \`${rm0.rel}:1\` (sha256=${rm0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const rBody2 = `checked: ${rm1.rel}\nnot checked: none\nSee \`${rm1.rel}:1\` (sha256=${rm1.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxReuse.reportDir, 'slice-1.md'), rBody1, 'utf8');
+  writeFileSync(path.join(fxReuse.reportDir, 'slice-2.md'), rBody2, 'utf8');
+  const firstCommit = await watchDotBurst({
+    manifestPath: fxReuse.staged.manifestPath,
+    reportDir: fxReuse.reportDir,
+    receiptDir: fxReuse.receiptDir,
+    verifiedDir: fxReuse.verifiedDir,
+    rootDir: fxReuse.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(firstCommit.exitCode, 0, JSON.stringify(firstCommit));
+  const reuseRes = await watchDotBurst({
+    manifestPath: fxReuse.staged.manifestPath,
+    reportDir: fxReuse.reportDir,
+    receiptDir: fxReuse.receiptDir,
+    verifiedDir: fxReuse.verifiedDir,
+    rootDir: fxReuse.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseRes.exitCode, 0, JSON.stringify(reuseRes));
+  assert.equal(reuseRes.reusedVerifiedBatch, true);
+  assert.equal(sha2.length, 64);
+
+  // 3) Tampered verified copy on restart MUST fail closed exit 2 RECONCILE_REQUIRED without overwriting/deleting the copy!
+  const fxMismatch = makeFixture('w3-crash-mismatch', { slices: 2 });
+  const mm0 = fxMismatch.staged.manifest.files[0];
+  const mBody1 = `checked: ${mm0.rel}\nnot checked: none\nSee \`${mm0.rel}:1\` (sha256=${mm0.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  const mSha1 = createHash('sha256').update(Buffer.from(mBody1, 'utf8')).digest('hex');
+  mkdirSync(fxMismatch.receiptDir, { recursive: true });
+  mkdirSync(fxMismatch.verifiedDir, { recursive: true });
+  writeFileSync(path.join(fxMismatch.reportDir, 'slice-1.md'), mBody1, 'utf8');
+  writeFileSync(path.join(fxMismatch.verifiedDir, 'slice-1.md'), `${mBody1}TAMPERED`, 'utf8');
+  writeFileSync(path.join(fxMismatch.receiptDir, 'slice-slice-1.md.json'), JSON.stringify({
+    attemptId: fxMismatch.staged.manifest.attemptId || null,
+    sliceId: 1,
+    file: 'slice-1.md',
+    manifestSha256: fxMismatch.staged.manifestSha256,
+    bytes: Buffer.byteLength(mBody1, 'utf8'),
+    sha256: mSha1,
+    validatorVersion: 'v1',
+    contract: 'audit-findings-v2',
+    result: 'SLICE_READY',
+    verifiedCopyPath: path.join(fxMismatch.verifiedDir, 'slice-1.md'),
+  }, null, 2), 'utf8');
+  const recReqRes = await watchDotBurst({
+    manifestPath: fxMismatch.staged.manifestPath,
+    reportDir: fxMismatch.reportDir,
+    receiptDir: fxMismatch.receiptDir,
+    verifiedDir: fxMismatch.verifiedDir,
+    rootDir: fxMismatch.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(recReqRes.exitCode, 2, JSON.stringify(recReqRes));
+  assert.equal(recReqRes.reason, 'RECONCILE_REQUIRED');
+  assert.equal(readFileSync(path.join(fxMismatch.verifiedDir, 'slice-1.md'), 'utf8'), `${mBody1}TAMPERED`, 'RECONCILE_REQUIRED must never delete or overwrite verified copy');
+});
+
+test('Wave-4 regressions (A-#11, A-O-07, SB-P2-1, SB-P2-2): stray file in sink fails UNEXPECTED_SINK_ENTRY across wait/--once/timeout, and --verified-dir requires --receipt-dir', async () => {
+  // 1) A-#11: Any unexpected file or subdirectory in reportDir fails closed exit 2 (UNEXPECTED_SINK_ENTRY) with published=false!
+  const fxStray = makeFixture('w4-stray-sink');
+  const m = fxStray.staged.manifest.files[0];
+  const validRep = `checked: ${m.rel}\nnot checked: none\nSee \`${m.rel}:1\` (sha256=${m.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxStray.reportDir, 'slice-1.md'), validRep, 'utf8');
+  writeFileSync(path.join(fxStray.reportDir, 'stray-note.txt'), 'stray\n', 'utf8');
+
+  const onceStray = await watchDotBurst({
+    manifestPath: fxStray.staged.manifestPath,
+    reportDir: fxStray.reportDir,
+    receiptDir: fxStray.receiptDir,
+    verifiedDir: fxStray.verifiedDir,
+    rootDir: fxStray.repo,
+    once: true,
+  });
+  assert.equal(onceStray.exitCode, 2, JSON.stringify(onceStray));
+  assert.equal(onceStray.reason, 'UNEXPECTED_SINK_ENTRY');
+  assert.equal(onceStray.deliveryOk, false);
+  assert.equal(onceStray.published, false);
+
+  const fullStray = await watchDotBurst({
+    manifestPath: fxStray.staged.manifestPath,
+    reportDir: fxStray.reportDir,
+    receiptDir: fxStray.receiptDir,
+    verifiedDir: fxStray.verifiedDir,
+    rootDir: fxStray.repo,
+    scanMs: 30,
+    settleMs: 80,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(fullStray.exitCode, 2, JSON.stringify(fullStray));
+  assert.equal(fullStray.reason, 'UNEXPECTED_SINK_ENTRY');
+  assert.equal(fullStray.published, false);
+  assert.equal(existsSync(path.join(fxStray.verifiedDir, 'slice-1.md')), false, 'No verified copy may be published when sink contains stray entries');
+
+  // 2) A-O-07: --verified-dir publish mode without --receipt-dir fails closed exit 2 RECEIPT_DIR_REQUIRED!
+  const fxNoRec = makeFixture('w4-no-receipt-dir');
+  writeFileSync(path.join(fxNoRec.reportDir, 'slice-1.md'), validRep, 'utf8');
+  const noRecRes = await watchDotBurst({
+    manifestPath: fxNoRec.staged.manifestPath,
+    reportDir: fxNoRec.reportDir,
+    verifiedDir: fxNoRec.verifiedDir,
+    rootDir: fxNoRec.repo,
+    scanMs: 30,
+    settleMs: 80,
+    allowShortSettle: true,
+    timeoutSec: 2,
+  });
+  assert.equal(noRecRes.exitCode, 2, JSON.stringify(noRecRes));
+  assert.equal(noRecRes.reason, 'RECEIPT_DIR_REQUIRED');
+
+  // 3) U-10: Restart reuse MUST check strictSchema, require --verified-dir, AND verify sink has zero unexpected files!
+  const fxU10 = makeFixture('w4b-u10-restart-reuse');
+  const mU10 = fxU10.staged.manifest.files[0];
+  const nonStrictRep = `checked: ${mU10.rel}\nnot checked: none\nSee \`${mU10.rel}:1\` (sha256=${mU10.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxU10.reportDir, 'slice-1.md'), nonStrictRep, 'utf8');
+  const u10Init = await watchDotBurst({
+    manifestPath: fxU10.staged.manifestPath,
+    reportDir: fxU10.reportDir,
+    receiptDir: fxU10.receiptDir,
+    verifiedDir: fxU10.verifiedDir,
+    rootDir: fxU10.repo,
+    strictSchema: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(u10Init.exitCode, 0, JSON.stringify(u10Init));
+  assert.equal(u10Init.strictSchema, false);
+
+  // 3a) Restarting with strictSchema: true against non-strict committed receipt MUST fail RECONCILE_REQUIRED!
+  const u10Strict = await watchDotBurst({
+    manifestPath: fxU10.staged.manifestPath,
+    reportDir: fxU10.reportDir,
+    receiptDir: fxU10.receiptDir,
+    verifiedDir: fxU10.verifiedDir,
+    rootDir: fxU10.repo,
+    strictSchema: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(u10Strict.exitCode, 2, JSON.stringify(u10Strict));
+  assert.equal(u10Strict.reason, 'RECONCILE_REQUIRED');
+
+  // 3b) Restarting WITHOUT --verified-dir against committed receipt MUST fail RECONCILE_REQUIRED (no blind reuse)!
+  const u10NoVer = await watchDotBurst({
+    manifestPath: fxU10.staged.manifestPath,
+    reportDir: fxU10.reportDir,
+    receiptDir: fxU10.receiptDir,
+    rootDir: fxU10.repo,
+    strictSchema: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(u10NoVer.exitCode, 2, JSON.stringify(u10NoVer));
+  assert.equal(u10NoVer.reason, 'RECONCILE_REQUIRED');
+
+  // 3c) Adding an unexpected stray file to reportDir before restart MUST refuse reuse (exit 2)!
+  writeFileSync(path.join(fxU10.reportDir, 'late-stray.txt'), 'stray\n', 'utf8');
+  const u10Stray = await watchDotBurst({
+    manifestPath: fxU10.staged.manifestPath,
+    reportDir: fxU10.reportDir,
+    receiptDir: fxU10.receiptDir,
+    verifiedDir: fxU10.verifiedDir,
+    rootDir: fxU10.repo,
+    strictSchema: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(u10Stray.exitCode, 2, JSON.stringify(u10Stray));
+  assert.ok(u10Stray.hardFailures.some((h) => h.reason === 'unexpected-sink-entry'), JSON.stringify(u10Stray.hardFailures));
 });

@@ -16,7 +16,7 @@
 // END_MODULE_MAP
 
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,8 @@ import {
   VALID_MODES,
   buildCompactPrompt,
   classifyForbiddenPath,
+  computeNeedleFileDigests,
+  computeWitnessPolicyBinding,
   detectSecret,
   sha256Buf,
   sha256Hex,
@@ -40,7 +42,9 @@ import {
 } from './stage-dot-pack.mjs';
 
 export const QUEUE_SCHEMA_VERSION = 1;
-const DB_USER_VERSION = 2;
+const DB_USER_VERSION = 3;
+const MAX_VERIFIED_COPY_BYTES = 16 * 1024 * 1024;
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const VALID_EXECUTORS = Object.freeze(['dot', 'codex']);
 const VALID_DURATIONS = Object.freeze(['standard', 'heavy']);
 const VALID_EFFORTS = Object.freeze(['low', 'medium', 'high', 'max']);
@@ -48,6 +52,10 @@ const SINGLE_CONTEXT_MODES = Object.freeze(new Set(['direct', 'light', 'deep', '
 
 function isExplicitSingleContextMode(jobPayload) {
   return Boolean(jobPayload?.modeExplicit && SINGLE_CONTEXT_MODES.has(String(jobPayload.mode || '').trim().toLowerCase()));
+}
+
+function requiresWitnessFirewall(contract) {
+  return String(contract || '').trim().toLowerCase() === 'heal-v2';
 }
 
 function normalizeOutputKey(name) {
@@ -71,11 +79,14 @@ function fitsCompactPromptBudget(jobPayloads, policy, { safetyMarginBytes = 0 } 
   const first = jobPayloads[0];
   const resolvedMode = resolveBurstMode(jobPayloads);
   const effectiveEffort = first.effort ? String(first.effort).trim().toLowerCase() : null;
+  const rawModel = typeof first.model === 'string' ? first.model.trim() : '';
+  const requestedModel = rawModel && rawModel.toLowerCase() !== 'default' ? rawModel : null;
   const expectedOutputs = jobPayloads.map((j, i) => j.expectedOutput || `slice-${i + 1}.md`);
   const sampleBurstId = 'b-000000000000';
   const sampleAttemptId = 'att-0000000000000000';
   const sampleNonce = '0'.repeat(32);
   const sampleSinkDir = path.join(policy.localOutDir, 'runs', sampleAttemptId);
+  const sampleStageDir = path.join(policy.controlDir || policy.localOutDir, 'staged', `${sampleAttemptId}-000000000000`);
   const packs = jobPayloads.map((_, i) => ({ file: `${sampleBurstId}-pack-${i + 1}.txt` }));
   const slices = jobPayloads.map((_, i) => ({ sliceId: i + 1, packFiles: [`${sampleBurstId}-pack-${i + 1}.txt`] }));
   const combinedTask = jobPayloads.map((j, i) => `Slice ${i + 1}: ${j.task}`).join(' | ');
@@ -83,11 +94,13 @@ function fitsCompactPromptBudget(jobPayloads, policy, { safetyMarginBytes = 0 } 
     const promptText = buildCompactPrompt({
       mode: resolvedMode,
       effort: effectiveEffort,
+      ...(requestedModel ? { requestedModel } : {}),
       task: combinedTask,
       exitCriterion: first.exitCriterion || '',
       contract: first.contract || 'audit-findings-v2',
       delivery: 'local-disk',
       localOut: sampleSinkDir,
+      stageOutDir: sampleStageDir,
       expectedOutputs,
       burstId: sampleBurstId,
       attemptId: sampleAttemptId,
@@ -146,7 +159,17 @@ const ALLOWED_JOB_KEYS = new Set([
   'strictModelProof',
 ]);
 const ALLOWED_FILE_OBJ_KEYS = new Set(['rel', 'sha256', 'hashDomain']);
-const ALLOWED_RECEIPT_KEYS = new Set(['schemaVersion', 'manifestSha256', 'needleCount', 'needleFileCount', 'scannedArtifactsSha256', 'verified']);
+const ALLOWED_RECEIPT_KEYS = new Set([
+  'schemaVersion',
+  'manifestSha256',
+  'policyBindingSha256',
+  'coveragePhases',
+  'needleCount',
+  'needleFileCount',
+  'scannedArtifactsSha256',
+  'verified',
+]);
+const REQUIRED_WITNESS_COVERAGE_PHASES = Object.freeze(['raw-input', 'normalized-input', 'final-emitted']);
 const DEFAULT_T1_COALESCE_MS = 15_000;
 const DEFAULT_MAX_UNTRIAGED_BATCHES = 2;
 const DEFAULT_TTL_T0_T1_SEC = 4 * 3600;
@@ -475,6 +498,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   manifest_sha256 TEXT,
   manifest_path TEXT,
   prompt_path TEXT,
+  prompt_sha256 TEXT,
+  prompt_bytes INTEGER,
   batch_sha256 TEXT,
   witness_receipt_json TEXT,
   sink_dir TEXT NOT NULL,
@@ -517,7 +542,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 `;
 
-const REQUIRED_TABLES = Object.freeze(['meta', 'jobs', 'attempts', 'attempt_slices', 'idempotency_keys', 'events']);
+const REQUIRED_TABLES = Object.freeze(['meta', 'policy_binding', 'jobs', 'attempts', 'attempt_slices', 'idempotency_keys', 'events']);
 
 function sleepSyncMs(ms) {
   const sab = new SharedArrayBuffer(4);
@@ -592,6 +617,8 @@ export function openQueueDb(controlDir, { initialize = false, readonly = false }
         const cols = db.prepare('PRAGMA table_info(attempts)').all();
         if (!cols.some((c) => c.name === 'batch_sha256')) db.exec('ALTER TABLE attempts ADD COLUMN batch_sha256 TEXT;');
         if (!cols.some((c) => c.name === 'witness_receipt_json')) db.exec('ALTER TABLE attempts ADD COLUMN witness_receipt_json TEXT;');
+        if (!cols.some((c) => c.name === 'prompt_sha256')) db.exec('ALTER TABLE attempts ADD COLUMN prompt_sha256 TEXT;');
+        if (!cols.some((c) => c.name === 'prompt_bytes')) db.exec('ALTER TABLE attempts ADD COLUMN prompt_bytes INTEGER;');
         db.exec(`PRAGMA user_version = ${DB_USER_VERSION};`);
       });
       return db;
@@ -620,6 +647,27 @@ export function openQueueDb(controlDir, { initialize = false, readonly = false }
       );
     }
 
+    const policy = loadPolicy(controlDir);
+    const pb = db.prepare('SELECT control_dir, repo_dir, local_out_dir, policy_sha256 FROM policy_binding WHERE id = 1').get();
+    if (!pb) {
+      throw new GateRefusalError(
+        'partial-queue-state',
+        '--queue',
+        'Queue database policy_binding row is missing; recover original queue state or reinitialize',
+      );
+    }
+    const bindingMatches = pathKey(pb.control_dir) === pathKey(policy.controlDir)
+      && pathKey(pb.repo_dir) === pathKey(policy.repoDir)
+      && pathKey(pb.local_out_dir) === pathKey(policy.localOutDir)
+      && String(pb.policy_sha256 || '').toLowerCase() === String(policy.policySha256 || '').toLowerCase();
+    if (!bindingMatches) {
+      throw new GateRefusalError(
+        'policy-binding-mismatch',
+        '--queue',
+        'Queue database policy_binding disagrees with policy.json',
+      );
+    }
+
     if (readonly) {
       return db;
     }
@@ -639,6 +687,8 @@ export function openQueueDb(controlDir, { initialize = false, readonly = false }
           const cols = db.prepare('PRAGMA table_info(attempts)').all();
           if (!cols.some((c) => c.name === 'batch_sha256')) db.exec('ALTER TABLE attempts ADD COLUMN batch_sha256 TEXT;');
           if (!cols.some((c) => c.name === 'witness_receipt_json')) db.exec('ALTER TABLE attempts ADD COLUMN witness_receipt_json TEXT;');
+          if (!cols.some((c) => c.name === 'prompt_sha256')) db.exec('ALTER TABLE attempts ADD COLUMN prompt_sha256 TEXT;');
+          if (!cols.some((c) => c.name === 'prompt_bytes')) db.exec('ALTER TABLE attempts ADD COLUMN prompt_bytes INTEGER;');
           db.exec(`PRAGMA user_version = ${DB_USER_VERSION};`);
         }
       });
@@ -792,7 +842,53 @@ export function loadPolicy(controlDir) {
 // END_BLOCK_SQLITE_LEDGER
 
 // START_BLOCK_QUEUE_OPERATIONS
-function validateWitnessReceipt(rawReceipt) {
+export function cleanupOwnedStageArtifacts(stageOutDir, ownedStageDirStat, createdArtifactIdentities = []) {
+  // U-11 / A-#12: Verify parent stageOutDir (dev, ino) ownership FIRST before touching ANY child,
+  // and skip unlink whenever item.dev or item.ino is missing or mismatched (fail closed, ZERO rmSync!).
+  if (!stageOutDir || !ownedStageDirStat || !existsSync(stageOutDir)) return { unlinked: 0, removedDir: false };
+  let dirSt;
+  try {
+    dirSt = lstatSync(stageOutDir, { bigint: true });
+  } catch {
+    return { unlinked: 0, removedDir: false };
+  }
+  if (
+    dirSt.isSymbolicLink()
+    || !dirSt.isDirectory()
+    || dirSt.dev !== ownedStageDirStat.dev
+    || dirSt.ino !== ownedStageDirStat.ino
+  ) {
+    return { unlinked: 0, removedDir: false };
+  }
+  let unlinked = 0;
+  for (const item of createdArtifactIdentities || []) {
+    if (!item || !item.path || !item.dev || !item.ino || !existsSync(item.path)) continue;
+    try {
+      const curSt = lstatSync(item.path, { bigint: true });
+      if (curSt.isSymbolicLink() || !curSt.isFile()) continue;
+      if (curSt.dev.toString() !== String(item.dev) || curSt.ino.toString() !== String(item.ino)) continue;
+      unlinkSync(item.path);
+      unlinked += 1;
+    } catch { /* ignore individual file cleanup error */ }
+  }
+  let removedDir = false;
+  try {
+    const postDirSt = lstatSync(stageOutDir, { bigint: true });
+    if (
+      !postDirSt.isSymbolicLink()
+      && postDirSt.isDirectory()
+      && postDirSt.dev === ownedStageDirStat.dev
+      && postDirSt.ino === ownedStageDirStat.ino
+      && readdirSync(stageOutDir).length === 0
+    ) {
+      rmdirSync(stageOutDir);
+      removedDir = true;
+    }
+  } catch { /* best-effort empty-dir rmdir */ }
+  return { unlinked, removedDir };
+}
+
+function validateWitnessReceipt(rawReceipt, expectedPolicyBindingSha256 = null) {
   if (!rawReceipt || typeof rawReceipt !== 'object' || Array.isArray(rawReceipt)) {
     return { ok: false, detail: 'witnessFirewallReceipt must be a JSON object' };
   }
@@ -801,11 +897,29 @@ function validateWitnessReceipt(rawReceipt) {
       return { ok: false, detail: 'witnessFirewallReceipt contains unsupported field' };
     }
   }
+  if (rawReceipt.schemaVersion !== 2) {
+    return { ok: false, detail: `witnessFirewallReceipt.schemaVersion must be 2 (got ${String(rawReceipt.schemaVersion ?? 'missing')}); re-stage with current dot-stage` };
+  }
   if (rawReceipt.verified !== true) {
     return { ok: false, detail: 'witnessFirewallReceipt.verified must be true' };
   }
   if (typeof rawReceipt.manifestSha256 !== 'string' || !SHA256_HEX_RE.test(rawReceipt.manifestSha256.trim())) {
     return { ok: false, detail: 'witnessFirewallReceipt.manifestSha256 must be a 64-hex SHA-256' };
+  }
+  if (typeof rawReceipt.policyBindingSha256 !== 'string' || !SHA256_HEX_RE.test(rawReceipt.policyBindingSha256.trim())) {
+    return { ok: false, detail: 'witnessFirewallReceipt.policyBindingSha256 must be a 64-hex SHA-256' };
+  }
+  if (expectedPolicyBindingSha256 && rawReceipt.policyBindingSha256.trim().toLowerCase() !== String(expectedPolicyBindingSha256).trim().toLowerCase()) {
+    return { ok: false, detail: 'witnessFirewallReceipt.policyBindingSha256 does not match active witness policy digest' };
+  }
+  if (!Array.isArray(rawReceipt.coveragePhases)) {
+    return { ok: false, detail: 'witnessFirewallReceipt.coveragePhases must be an array' };
+  }
+  const phaseSet = new Set(rawReceipt.coveragePhases.map((p) => String(p || '').trim()));
+  for (const reqPhase of REQUIRED_WITNESS_COVERAGE_PHASES) {
+    if (!phaseSet.has(reqPhase)) {
+      return { ok: false, detail: `witnessFirewallReceipt.coveragePhases missing required phase "${reqPhase}"` };
+    }
   }
   if (typeof rawReceipt.scannedArtifactsSha256 !== 'string' || !SHA256_HEX_RE.test(rawReceipt.scannedArtifactsSha256.trim())) {
     return { ok: false, detail: 'witnessFirewallReceipt.scannedArtifactsSha256 must be a 64-hex SHA-256' };
@@ -816,14 +930,108 @@ function validateWitnessReceipt(rawReceipt) {
   return {
     ok: true,
     receipt: {
-      schemaVersion: rawReceipt.schemaVersion ?? 1,
+      schemaVersion: 2,
       manifestSha256: rawReceipt.manifestSha256.trim().toLowerCase(),
+      policyBindingSha256: rawReceipt.policyBindingSha256.trim().toLowerCase(),
+      coveragePhases: [...REQUIRED_WITNESS_COVERAGE_PHASES],
       needleCount: rawReceipt.needleCount,
       ...(Number.isInteger(rawReceipt.needleFileCount) && rawReceipt.needleFileCount >= 1 ? { needleFileCount: rawReceipt.needleFileCount } : {}),
       scannedArtifactsSha256: rawReceipt.scannedArtifactsSha256.trim().toLowerCase(),
       verified: true,
     },
   };
+}
+
+/**
+ * A-#13 (A-O-08): Atomically sweep strictly pre-send RESERVED/SEALED attempts whose linked job(s)
+ * expired (effectiveNow >= expires_at). NEVER touches SEND_INTENT, ACCEPTED, or UNKNOWN_DELIVERY!
+ * Surviving non-expired RESERVED sibling jobs return to QUEUED with original expires_at preserved.
+ */
+function sweepPreSendExpiry(db, effectiveNow, { targetAttemptId = null } = {}) {
+  const expiredAttempts = [];
+  const expiredJobs = [];
+  const requeuedSiblings = [];
+
+  if (!targetAttemptId) {
+    db.prepare("UPDATE jobs SET state = 'EXPIRED', rev = rev + 1 WHERE state = 'QUEUED' AND expires_at <= ?").run(effectiveNow);
+  }
+
+  const candidateAttempts = targetAttemptId
+    ? db.prepare(`
+        SELECT DISTINCT a.attempt_id, a.state, a.rev
+        FROM attempts a
+        JOIN attempt_slices s ON s.attempt_id = a.attempt_id
+        JOIN jobs j ON j.job_id = s.job_id
+        WHERE a.attempt_id = ?
+          AND a.state IN ('RESERVED', 'SEALED')
+          AND COALESCE(a.result_state, 'NONE') = 'NONE'
+          AND j.expires_at <= ?
+      `).all(targetAttemptId, effectiveNow)
+    : db.prepare(`
+        SELECT DISTINCT a.attempt_id, a.state, a.rev
+        FROM attempts a
+        JOIN attempt_slices s ON s.attempt_id = a.attempt_id
+        JOIN jobs j ON j.job_id = s.job_id
+        WHERE a.state IN ('RESERVED', 'SEALED')
+          AND COALESCE(a.result_state, 'NONE') = 'NONE'
+          AND j.expires_at <= ?
+        ORDER BY a.created_at ASC, a.attempt_id ASC
+      `).all(effectiveNow);
+
+  for (const att of candidateAttempts) {
+    const nextRev = Number(att.rev) + 1;
+    const attUpd = db.prepare(`
+      UPDATE attempts SET state = 'CANCELLED', rev = ?, updated_at = ?
+      WHERE attempt_id = ? AND state IN ('RESERVED', 'SEALED') AND COALESCE(result_state, 'NONE') = 'NONE' AND rev = ?
+    `).run(nextRev, effectiveNow, att.attempt_id, Number(att.rev));
+    if (attUpd.changes !== 1) continue;
+
+    const linkedJobs = db.prepare(`
+      SELECT DISTINCT s.job_id, j.state, j.rev, j.expires_at
+      FROM attempt_slices s
+      JOIN jobs j ON j.job_id = s.job_id
+      WHERE s.attempt_id = ?
+      ORDER BY s.slice_id ASC
+    `).all(att.attempt_id);
+
+    const attExpiredJobs = [];
+    const attRequeued = [];
+    for (const lj of linkedJobs) {
+      if (lj.state !== 'RESERVED') continue;
+      if (Number(lj.expires_at) <= effectiveNow) {
+        const u = db.prepare("UPDATE jobs SET state = 'EXPIRED', rev = rev + 1 WHERE job_id = ? AND state = 'RESERVED' AND rev = ?")
+          .run(lj.job_id, Number(lj.rev));
+        if (u.changes === 1) {
+          attExpiredJobs.push(lj.job_id);
+          expiredJobs.push(lj.job_id);
+        }
+      } else {
+        const u = db.prepare("UPDATE jobs SET state = 'QUEUED', rev = rev + 1 WHERE job_id = ? AND state = 'RESERVED' AND rev = ?")
+          .run(lj.job_id, Number(lj.rev));
+        if (u.changes === 1) {
+          attRequeued.push(lj.job_id);
+          requeuedSiblings.push(lj.job_id);
+        }
+      }
+    }
+
+    appendEvent(db, {
+      attemptId: att.attempt_id,
+      jobId: attExpiredJobs[0] || null,
+      kind: 'ATTEMPT_EXPIRED',
+      reason: `expired=${attExpiredJobs.length},requeued=${attRequeued.length}`,
+      at: effectiveNow,
+    });
+    expiredAttempts.push({
+      attemptId: att.attempt_id,
+      previousState: att.state,
+      rev: nextRev,
+      expiredJobs: attExpiredJobs,
+      requeuedSiblings: attRequeued,
+    });
+  }
+
+  return { expiredAttempts, expiredJobs, requeuedSiblings };
 }
 
 export function computeDedupKey(job) {
@@ -1458,17 +1666,17 @@ export function enqueueJob({ controlDir, jobRawText, requestId, allowHeavy = fal
     }
     validatedWitnessReceipt = wr.receipt;
   }
-  if (tier === 0 && contract === 'heal-v2' && !validatedWitnessReceipt) {
+  if (requiresWitnessFirewall(contract) && !validatedWitnessReceipt) {
     const hint = job.witness_firewall_verified === true
       ? 'Bare witness_firewall_verified: true boolean is not accepted; supply a manifest-bound witnessFirewallReceipt produced by dot-stage --needle-file'
-      : 'Refused Tier 0 heal-v2 job without manifest-bound witnessFirewallReceipt';
+      : 'Refused heal-v2 job without manifest-bound witnessFirewallReceipt';
     throw new GateRefusalError('missing-witness-firewall-receipt', 'witnessFirewallReceipt', hint);
   }
-  if (tier === 0 && contract === 'heal-v2' && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
+  if (requiresWitnessFirewall(contract) && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
     throw new GateRefusalError(
       'missing-policy-needle-files',
       'needleFiles',
-      'Refused enqueueing Tier 0 heal-v2 job without policy --needle-file configured at init',
+      'Refused enqueueing heal-v2 job without policy --needle-file configured at init',
     );
   }
 
@@ -1581,8 +1789,9 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
       sinkDirToProvision = null;
       provisionedAttempt = null;
       const effectiveNow = nowMs ?? Date.now();
+      let sweptPreSend = { expiredAttempts: [], expiredJobs: [], requeuedSiblings: [] };
       if (!dryRun) {
-        db.prepare("UPDATE jobs SET state = 'EXPIRED', rev = rev + 1 WHERE state = 'QUEUED' AND expires_at <= ?").run(effectiveNow);
+        sweptPreSend = sweepPreSendExpiry(db, effectiveNow);
       }
 
       const meta = db.prepare('SELECT paused, pause_reason, rev FROM meta WHERE id = 1').get();
@@ -1596,10 +1805,22 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
       let reservedNotStarted = 0;
       let remainingCap = 0;
 
+      // For dryRun, project pre-send expiry without mutating DB so projected capacity matches committed sweep.
+      const preSendNotExpiredClause = dryRun
+        ? `AND NOT (a.state IN ('RESERVED','SEALED') AND COALESCE(a.result_state, 'NONE') = 'NONE' AND EXISTS (
+             SELECT 1 FROM attempt_slices sx JOIN jobs jx ON jx.job_id = sx.job_id
+             WHERE sx.attempt_id = a.attempt_id AND jx.expires_at <= ${Math.floor(effectiveNow)}
+           ))`
+        : '';
+
       if (execNorm === 'dot') {
-        const capRows = db.prepare(
-          "SELECT state, COUNT(*) AS cnt FROM attempts WHERE executor = 'dot' AND state IN ('RESERVED','SEALED','SEND_INTENT','ACCEPTED','UNKNOWN_DELIVERY') GROUP BY state",
-        ).all();
+        const capRows = db.prepare(`
+          SELECT a.state, COUNT(*) AS cnt
+          FROM attempts a
+          WHERE a.executor = 'dot' AND a.state IN ('RESERVED','SEALED','SEND_INTENT','ACCEPTED','UNKNOWN_DELIVERY')
+          ${preSendNotExpiredClause}
+          GROUP BY a.state
+        `).all();
         for (const r of capRows) {
           const cnt = Number(r.cnt);
           if (r.state === 'SEND_INTENT' || r.state === 'ACCEPTED') active += cnt;
@@ -1614,6 +1835,7 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
           FROM attempts a
           JOIN attempt_slices s ON s.attempt_id = a.attempt_id
           WHERE a.executor = 'codex' AND a.state IN ('RESERVED','SEALED','SEND_INTENT','ACCEPTED','UNKNOWN_DELIVERY')
+          ${preSendNotExpiredClause}
           GROUP BY a.state
         `).all();
         for (const r of capRows) {
@@ -1624,6 +1846,7 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
         }
         remainingCap = Math.max(0, capLimit - active - unknownDelivery - reservedNotStarted);
       }
+      void sweptPreSend;
 
       if (remainingCap <= 0) {
         return {
@@ -1841,12 +2064,12 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
         };
       }
 
-      const hasTier0Heal = chosen.some((j) => Number(j.tier) === 0 && j.contract === 'heal-v2');
-      if (hasTier0Heal && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
+      const hasHealV2 = chosen.some((j) => requiresWitnessFirewall(j.contract));
+      if (hasHealV2 && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
         throw new GateRefusalError(
           'missing-policy-needle-files',
           seed.job_id,
-          'Refused popping Tier 0 heal-v2 job without policy --needle-file configured at init',
+          'Refused popping heal-v2 job without policy --needle-file configured at init',
         );
       }
 
@@ -1992,7 +2215,7 @@ export function popBurst({ controlDir, maxSlots = 3, executor = 'dot', dryRun = 
   return txResult;
 }
 
-export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
+export function stageAttempt({ controlDir, attemptId, rev, stageDir = null, nowMs = null }) {
   const canonicalControl = canonicalizeNoReparseAncestors(controlDir, '--queue');
   const policy = loadPolicy(canonicalControl);
   const db = openQueueDb(canonicalControl, { readonly: true });
@@ -2034,10 +2257,10 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
   const allPaths = [];
   const callerFileHashes = [];
   const sliceFileAssignments = [];
-  let isTier0Heal = false;
+  let isHealV2 = requiresWitnessFirewall(attemptRow.contract);
 
   for (const sr of sliceRows) {
-    if (Number(sr.tier) === 0 && sr.contract === 'heal-v2') isTier0Heal = true;
+    if (requiresWitnessFirewall(sr.contract)) isHealV2 = true;
     const jp = JSON.parse(sr.payload_json);
     if (String(sr.consumer || '') !== refConsumer || (jp.consumer !== undefined && String(jp.consumer) !== refConsumer)) {
       throw new GateRefusalError('consumer-mismatch', attemptId, `Refused multi-owner attempt ${attemptId}: all slices must share one consumer`);
@@ -2091,23 +2314,96 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
     sliceFileAssignments.push(sliceOwned);
   }
 
-  // Witness Firewall Layer 3: Tier 0 heal-v2 staging MUST have policy needleFiles configured so stageDotPack generates a fresh manifest-bound witnessFirewallReceipt!
-  if (isTier0Heal && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
+  // Witness Firewall Layer 3: EVERY heal-v2 staging (all tiers) MUST have policy needleFiles configured so stageDotPack generates a fresh manifest-bound witnessFirewallReceipt (Q-05)!
+  if (isHealV2 && (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0)) {
     throw new GateRefusalError(
       'missing-policy-needle-files',
       attemptId,
-      'Refused staging Tier 0 heal-v2 attempt without policy --needle-file configured at init',
+      'Refused staging heal-v2 attempt without policy --needle-file configured at init',
     );
   }
 
   const stageNonce = randomBytes(6).toString('hex');
-  const stageOutDir = path.join(canonicalControl, 'staged', `${attemptId}-${stageNonce}`);
+  let stageOutDir;
+  const customStageDir = typeof stageDir === 'string' && stageDir.trim().length > 0;
+  if (customStageDir) {
+    const stageCheck = inspectNoReparsePath(stageDir, {
+      label: '--stage-dir',
+      allowMissingTail: true,
+      allowTilde: false,
+      checkPortableSegments: false,
+      expectKind: 'dir',
+    });
+    if (!stageCheck.ok) {
+      const reason = stageCheck.reason === 'reparse-point' ? 'reparse-point' : 'invalid-stage-dir';
+      throw new GateRefusalError(reason, '--stage-dir', stageCheck.detail);
+    }
+    const canonicalStageDir = stageCheck.canonicalPath;
+    if (isWithinRoot(canonicalStageDir, canonicalControl) || isWithinRoot(canonicalControl, canonicalStageDir)) {
+      throw new GateRefusalError(
+        'stage-dir-overlaps-control',
+        '--stage-dir',
+        'Refused: --stage-dir must be strictly disjoint from --control-dir / --queue',
+      );
+    }
+    if (isWithinRoot(canonicalStageDir, policy.repoDir) || isWithinRoot(policy.repoDir, canonicalStageDir)) {
+      throw new GateRefusalError(
+        'stage-dir-overlaps-repo',
+        '--stage-dir',
+        'Refused: --stage-dir must be strictly disjoint from target repository',
+      );
+    }
+    if (isWithinRoot(canonicalStageDir, policy.localOutDir)
+      || isWithinRoot(policy.localOutDir, canonicalStageDir)
+      || isWithinRoot(canonicalStageDir, attemptRow.sink_dir)
+      || isWithinRoot(attemptRow.sink_dir, canonicalStageDir)) {
+      throw new GateRefusalError(
+        'stage-dir-overlaps-local-out',
+        '--stage-dir',
+        'Refused: --stage-dir must be strictly disjoint from --local-out sink directory',
+      );
+    }
+    stageOutDir = canonicalStageDir;
+  } else {
+    stageOutDir = path.join(canonicalControl, 'staged', `${attemptId}-${stageNonce}`);
+  }
+
+  // A-#12 (A-O-05): Reserve stageOutDir exclusively via atomic non-recursive mkdirSync BEFORE any I/O!
+  // Losing concurrent racers get EEXIST and NEVER touch or delete the winner's directory or files.
+  const stageParentDir = path.dirname(stageOutDir);
+  if (!existsSync(stageParentDir)) {
+    mkdirSync(stageParentDir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+  }
+  let ownsStageDir = false;
+  let ownedStageDirStat = null;
+  try {
+    mkdirSync(stageOutDir, process.platform !== 'win32' ? { mode: 0o700 } : undefined);
+    ownsStageDir = true;
+    const st = lstatSync(stageOutDir, { bigint: true });
+    ownedStageDirStat = { dev: st.dev, ino: st.ino };
+  } catch (mkdirErr) {
+    if (mkdirErr && mkdirErr.code === 'EEXIST') {
+      let hasEntries = false;
+      try { hasEntries = readdirSync(stageOutDir).length > 0; } catch { hasEntries = true; }
+      throw new GateRefusalError(
+        hasEntries ? 'stage-dir-not-empty' : 'stage-dir-already-exists',
+        '--stage-dir',
+        hasEntries
+          ? 'Refused: --stage-dir already exists and is not empty; pass a fresh unused directory path'
+          : 'Refused: --stage-dir already exists (concurrent or prior reservation); pass a fresh unused directory path',
+      );
+    }
+    throw mkdirErr;
+  }
+
   const hasPerSliceSpecs = sliceRows.length > 1 && sliceFileAssignments.every((arr) => arr.length > 0);
   const allSliceJobs = sliceRows.map((sr) => JSON.parse(sr.payload_json));
   const resolvedMode = resolveBurstMode(allSliceJobs);
+  const requestedModel = refModel.trim() && refModel.trim().toLowerCase() !== 'default' ? refModel.trim() : null;
   const stageOpts = {
     mode: resolvedMode,
     ...(firstJob.effort ? { effort: String(firstJob.effort).trim().toLowerCase() } : {}),
+    ...(requestedModel ? { requestedModel } : {}),
     slices: sliceRows.length,
     delivery: 'local-disk',
     localOut: attemptRow.sink_dir,
@@ -2139,8 +2435,26 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
   }
 
   let sealedCommitted = false;
+  let createdArtifactIdentities = [];
   try {
     const staged = stageDotPack(stageOpts, { cwd: policy.repoDir });
+    if (Array.isArray(staged.createdArtifacts) && staged.createdArtifacts.length > 0) {
+      createdArtifactIdentities = staged.createdArtifacts;
+    } else {
+      createdArtifactIdentities = [
+        ...(staged.packPaths || []),
+        staged.promptPath,
+        staged.manifestPath,
+        staged.witnessReceiptPath,
+      ].filter(Boolean).map((p) => {
+        try {
+          const st = lstatSync(p, { bigint: true });
+          return { path: p, dev: st.dev.toString(), ino: st.ino.toString() };
+        } catch {
+          return { path: p, dev: null, ino: null };
+        }
+      });
+    }
     const emittedOutputs = staged.manifest?.delivery?.expectedOutputs || [];
     if (emittedOutputs.length !== sliceRows.length || (staged.manifest?.slices?.length || 0) !== sliceRows.length) {
       throw new GateRefusalError(
@@ -2178,15 +2492,34 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
       }
     }
 
-    // Verify Witness Firewall Layer 3 manifest-bound receipt when Tier 0 heal-v2 or policy needleFiles are active!
+    // Verify Witness Firewall Layer 3 manifest-bound + policy-bound receipt when Tier 0 heal-v2 or policy needleFiles are active!
     let witnessReceiptJson = null;
     if (staged.witnessFirewallReceipt) {
-      if (staged.witnessFirewallReceipt.verified !== true || staged.witnessFirewallReceipt.manifestSha256 !== staged.manifestSha256) {
-        throw new GateRefusalError('witness-receipt-mismatch', attemptId, 'Staged Witness Firewall receipt does not bind to manifestSha256');
+      const expectedNeedleDigests = computeNeedleFileDigests(policy.needleFiles || [], policy.repoDir);
+      const expectedPolicySha = computeWitnessPolicyBinding({
+        contract: attemptRow.contract,
+        denyGlobs: policy.forbiddenGlobs || [],
+        needleFileDigests: expectedNeedleDigests,
+        needleCount: staged.witnessFirewallReceipt.needleCount,
+      });
+      if (
+        staged.witnessFirewallReceipt.verified !== true
+        || staged.witnessFirewallReceipt.manifestSha256 !== staged.manifestSha256
+        || staged.witnessFirewallReceipt.policyBindingSha256 !== expectedPolicySha
+      ) {
+        throw new GateRefusalError('witness-receipt-mismatch', attemptId, 'Staged Witness Firewall receipt does not bind to manifestSha256 and active policy');
       }
       witnessReceiptJson = JSON.stringify(staged.witnessFirewallReceipt);
-    } else if (isTier0Heal) {
-      throw new GateRefusalError('missing-witness-firewall-receipt', attemptId, 'Tier 0 heal-v2 staging failed to produce manifest-bound witnessFirewallReceipt');
+      // Keep external Dot-readable --stage-dir free of control-plane receipt files (store receipt under controlDir/staged/).
+      if (customStageDir && staged.witnessReceiptPath && existsSync(staged.witnessReceiptPath)) {
+        const ctrlStagedDir = path.join(canonicalControl, 'staged');
+        mkdirSync(ctrlStagedDir, { recursive: true, ...(process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+        const ctrlReceiptPath = path.join(ctrlStagedDir, `${attemptId}-${stageNonce}-witness-receipt.json`);
+        writeFileSync(ctrlReceiptPath, readFileSync(staged.witnessReceiptPath), process.platform !== 'win32' ? { mode: 0o600 } : undefined);
+        unlinkSync(staged.witnessReceiptPath);
+      }
+    } else if (isHealV2) {
+      throw new GateRefusalError('missing-witness-firewall-receipt', attemptId, 'heal-v2 staging failed to produce manifest-bound witnessFirewallReceipt');
     }
 
     // Verify every caller-supplied files[].sha256 against staged manifest before committing SEALED!
@@ -2232,7 +2565,11 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
       slicePackHashes.set(sr.slice_id, sha256Hex(JSON.stringify(orderedPairs)));
     }
 
-    // Commit SEALED state inside BEGIN IMMEDIATE with CAS re-check.
+    const promptBuf = readFileSync(staged.promptPath);
+    const promptSha256 = sha256Buf(promptBuf);
+    const promptBytes = promptBuf.length;
+
+    // Commit SEALED state inside BEGIN IMMEDIATE with CAS re-check + pre-send expiry guard (A-#13).
     const db2 = openQueueDb(canonicalControl);
     try {
       const result = withImmediateTx(db2, () => {
@@ -2241,11 +2578,22 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
         if (!cur || cur.state !== 'RESERVED' || Number(cur.rev) !== Number(rev)) {
           throw new GateRefusalError('rev-mismatch', attemptId, `Attempt ${attemptId} changed concurrently during staging`);
         }
+        const expiredInStage = db2.prepare(`
+          SELECT s.job_id FROM attempt_slices s JOIN jobs j ON j.job_id = s.job_id
+          WHERE s.attempt_id = ? AND j.expires_at <= ? LIMIT 1
+        `).get(attemptId, effectiveNow);
+        if (expiredInStage) {
+          sweepPreSendExpiry(db2, effectiveNow, { targetAttemptId: attemptId });
+          throw new GateRefusalError('attempt-expired', attemptId, `Attempt ${attemptId} expired before SEALED commit`);
+        }
         const nextRev = Number(rev) + 1;
-        db2.prepare(`
-          UPDATE attempts SET state = 'SEALED', manifest_sha256 = ?, manifest_path = ?, prompt_path = ?, witness_receipt_json = ?, rev = ?, updated_at = ?
+        const sealUpd = db2.prepare(`
+          UPDATE attempts SET state = 'SEALED', manifest_sha256 = ?, manifest_path = ?, prompt_path = ?, prompt_sha256 = ?, prompt_bytes = ?, witness_receipt_json = ?, rev = ?, updated_at = ?
           WHERE attempt_id = ? AND state = 'RESERVED' AND rev = ?
-        `).run(staged.manifestSha256, staged.manifestPath, staged.promptPath, witnessReceiptJson, nextRev, effectiveNow, attemptId, Number(rev));
+        `).run(staged.manifestSha256, staged.manifestPath, staged.promptPath, promptSha256, promptBytes, witnessReceiptJson, nextRev, effectiveNow, attemptId, Number(rev));
+        if (sealUpd.changes !== 1) {
+          throw new GateRefusalError('rev-mismatch', attemptId, `Attempt ${attemptId} changed concurrently during SEALED commit`);
+        }
         for (const sr of sliceRows) {
           db2.prepare('UPDATE attempt_slices SET pack_sha256 = ? WHERE attempt_id = ? AND slice_id = ?').run(slicePackHashes.get(sr.slice_id), attemptId, sr.slice_id);
         }
@@ -2257,9 +2605,12 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
             op: 'stage',
             attemptId,
             rev: nextRev,
+            stageDir: stageOutDir,
             manifestPath: staged.manifestPath,
             manifestSha256: staged.manifestSha256,
             promptPath: staged.promptPath,
+            promptSha256,
+            promptBytes,
             packPaths: staged.packPaths,
             ...(staged.witnessFirewallReceipt ? { witnessFirewallReceipt: staged.witnessFirewallReceipt } : {}),
             seq,
@@ -2272,14 +2623,26 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
       db2.close();
     }
   } catch (err) {
-    // Only delete THIS invocation's exclusively owned stageOutDir so a concurrent winning SEALED attempt is never touched!
-    if (!sealedCommitted && existsSync(stageOutDir)) {
-      try {
-        rmSync(stageOutDir, { recursive: true, force: true });
-      } catch { /* best-effort cleanup */ }
+    // A-#12 (A-O-05) + U-11: Verify stageOutDir identity BEFORE unlinking any children; never unlink null/mismatched identities; ZERO rmSync!
+    if (!sealedCommitted && ownsStageDir && ownedStageDirStat && existsSync(stageOutDir)) {
+      cleanupOwnedStageArtifacts(stageOutDir, ownedStageDirStat, createdArtifactIdentities);
     }
-    // If post-pack compact prompt overflow still occurred on RESERVED, atomically release the attempt so the queue is never stranded!
-    if (!sealedCommitted && /Compact prompt exceeded/i.test(String(err?.message || ''))) {
+    // Release RESERVED atomically under rev CAS on terminal pre-SEALED failure (Q-01 / SB-P2-3):
+    // Requeue-by-ungrouping ONLY for recoverable multi-slice burst-size errors; deterministic content/security/policy refusals
+    // ALWAYS mark attempt BLOCKED + jobs FAILED so they NEVER enter an infinite poison requeue loop!
+    const isCompactOverflow = /Compact prompt exceeded/i.test(String(err?.message || ''));
+    const isTerminalStageErr = !sealedCommitted && (
+      isCompactOverflow
+      || (err instanceof GateRefusalError && err.reason !== 'rev-mismatch' && err.reason !== 'attempt-expired')
+      || err instanceof UsageError
+    );
+    if (isTerminalStageErr) {
+      const releaseReason = isCompactOverflow ? 'compact-prompt-overflow' : (err?.reason || 'stage-terminal-failure');
+      const isRecoverableBurstSplit = sliceRows.length > 1 && (
+        isCompactOverflow
+        || releaseReason === 'slice-count-mismatch'
+        || releaseReason === 'slice-membership-mismatch'
+      );
       let recoveryErr = null;
       try {
         const relDb = openQueueDb(canonicalControl);
@@ -2288,8 +2651,8 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
             const effectiveNow = nowMs ?? Date.now();
             const cur = relDb.prepare('SELECT state, rev FROM attempts WHERE attempt_id = ?').get(attemptId);
             if (cur && cur.state === 'RESERVED' && Number(cur.rev) === Number(rev)) {
-              const targetAttemptState = sliceRows.length > 1 ? 'CANCELLED' : 'BLOCKED';
-              const targetJobState = sliceRows.length > 1 ? 'QUEUED' : 'FAILED';
+              const targetAttemptState = isRecoverableBurstSplit ? 'CANCELLED' : 'BLOCKED';
+              const targetJobState = isRecoverableBurstSplit ? 'QUEUED' : 'FAILED';
               const attUpd = relDb.prepare(
                 "UPDATE attempts SET state = ?, rev = rev + 1, updated_at = ? WHERE attempt_id = ? AND state = 'RESERVED' AND rev = ?",
               ).run(targetAttemptState, effectiveNow, attemptId, Number(rev));
@@ -2303,7 +2666,7 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
               if (jobUpd.changes !== sliceRows.length) {
                 throw new Error(`Expected ${sliceRows.length} RESERVED job(s) updated to ${targetJobState}, got ${jobUpd.changes}`);
               }
-              appendEvent(relDb, { attemptId, kind: targetAttemptState, reason: 'compact-prompt-overflow', at: effectiveNow });
+              appendEvent(relDb, { attemptId, kind: targetAttemptState, reason: releaseReason, at: effectiveNow });
             }
           });
         } finally {
@@ -2324,10 +2687,10 @@ export function stageAttempt({ controlDir, attemptId, rev, nowMs = null }) {
   }
 }
 
-export function permitAttempt({ controlDir, attemptId, rev, requestId, nowMs = null }) {
+export function permitAttempt({ controlDir, attemptId, rev, requestId, maxActiveExecutorSlices = null, nowMs = null }) {
   if (!requestId || !String(requestId).trim()) throw new UsageError('permit requires --request-id <key>');
   const canonicalControl = canonicalizeNoReparseAncestors(controlDir, '--queue');
-  loadPolicy(canonicalControl);
+  const policy = loadPolicy(canonicalControl);
   const reqSha = sha256Hex(JSON.stringify({ attemptId, rev: Number(rev) }));
 
   const db = openQueueDb(canonicalControl);
@@ -2335,7 +2698,7 @@ export function permitAttempt({ controlDir, attemptId, rev, requestId, nowMs = n
     return withImmediateTx(db, () => {
       const effectiveNow = nowMs ?? Date.now();
       // ALWAYS inspect current attempt state AND result_state BEFORE replaying any historical permit requestId!
-      const cur = db.prepare('SELECT state, result_state, rev, manifest_sha256, contract, witness_receipt_json FROM attempts WHERE attempt_id = ?').get(attemptId);
+      const cur = db.prepare('SELECT state, result_state, rev, manifest_sha256, contract, witness_receipt_json, executor FROM attempts WHERE attempt_id = ?').get(attemptId);
       if (!cur) throw new UsageError(`Attempt not found: ${attemptId}`);
       if (cur.state === 'UNKNOWN_DELIVERY') {
         const prior = checkIdempotency(db, requestId, 'permit', reqSha);
@@ -2400,33 +2763,137 @@ export function permitAttempt({ controlDir, attemptId, rev, requestId, nowMs = n
         throw new GateRefusalError('rev-mismatch', attemptId, `CAS rev mismatch for ${attemptId}: expected ${cur.rev}, got ${rev}`);
       }
 
-      // Witness Firewall Layer 3 enforcement at permit transition for Tier 0 heal-v2 attempts!
-      const hasT0Heal = Boolean(db.prepare(`
+      // Witness Firewall Layer 3 enforcement at permit transition for ALL heal-v2 attempts regardless of tier (Q-05)!
+      const hasHealV2 = requiresWitnessFirewall(cur.contract) || Boolean(db.prepare(`
         SELECT 1 FROM attempt_slices s JOIN jobs j ON j.job_id = s.job_id
-        WHERE s.attempt_id = ? AND j.tier = 0 AND j.contract = 'heal-v2' LIMIT 1
+        WHERE s.attempt_id = ? AND LOWER(j.contract) = 'heal-v2' LIMIT 1
       `).get(attemptId));
-      if (hasT0Heal) {
+      if (hasHealV2) {
         let receipt = null;
         try {
           receipt = cur.witness_receipt_json ? JSON.parse(cur.witness_receipt_json) : null;
         } catch {
           receipt = null;
         }
-        const vr = validateWitnessReceipt(receipt);
+        if (!Array.isArray(policy.needleFiles) || policy.needleFiles.length === 0) {
+          throw new GateRefusalError(
+            'witness-receipt-unverified',
+            attemptId,
+            'Refused permit for heal-v2 attempt: queue policy has no configured needleFiles',
+          );
+        }
+        const expectedNeedleDigests = computeNeedleFileDigests(policy.needleFiles, policy.repoDir);
+        const expectedPolicySha = receipt && Number.isInteger(receipt.needleCount)
+          ? computeWitnessPolicyBinding({
+            contract: cur.contract,
+            denyGlobs: policy.forbiddenGlobs || [],
+            needleFileDigests: expectedNeedleDigests,
+            needleCount: receipt.needleCount,
+          })
+          : null;
+        const vr = validateWitnessReceipt(receipt, expectedPolicySha);
         if (!vr.ok || !cur.manifest_sha256 || vr.receipt.manifestSha256 !== cur.manifest_sha256.toLowerCase()) {
           throw new GateRefusalError(
             'witness-receipt-unverified',
             attemptId,
-            'Refused permit for Tier 0 heal-v2 attempt: missing or mismatched manifest-bound witnessFirewallReceipt',
+            `Refused permit for heal-v2 attempt: ${vr.detail || 'missing or mismatched manifest/policy-bound witnessFirewallReceipt'}`,
           );
         }
       }
 
+      // Enforce queue pause and linked job TTL expiry on SEALED attempts before committing SEND_INTENT (Q-04)!
+      const metaRow = db.prepare('SELECT paused, pause_reason FROM meta WHERE id = 1').get();
+      if (Number(metaRow?.paused) === 1) {
+        return {
+          exitCode: 6,
+          payload: {
+            ok: false,
+            op: 'permit',
+            sendAllowed: false,
+            reason: 'QUEUE_PAUSED',
+            pauseReason: metaRow.pause_reason || null,
+            attemptId,
+            state: cur.state,
+            rev: Number(cur.rev),
+          },
+        };
+      }
+      const expiredSlice = db.prepare(`
+        SELECT s.job_id, j.expires_at
+        FROM attempt_slices s JOIN jobs j ON j.job_id = s.job_id
+        WHERE s.attempt_id = ? AND j.expires_at <= ?
+        LIMIT 1
+      `).get(attemptId, effectiveNow);
+      if (expiredSlice) {
+        // A-#13 (A-O-08): Atomically cancel this expired pre-send SEALED attempt and return healthy siblings to QUEUED!
+        const swept = sweepPreSendExpiry(db, effectiveNow, { targetAttemptId: attemptId });
+        const sweptInfo = swept.expiredAttempts[0] || null;
+        return {
+          exitCode: 6,
+          payload: {
+            ok: false,
+            op: 'permit',
+            sendAllowed: false,
+            reason: 'ATTEMPT_EXPIRED',
+            expiredJobId: expiredSlice.job_id,
+            attemptId,
+            state: sweptInfo ? 'CANCELLED' : cur.state,
+            rev: sweptInfo ? sweptInfo.rev : Number(cur.rev),
+            ...(sweptInfo ? { requeuedSiblings: sweptInfo.requeuedSiblings } : {}),
+          },
+        };
+      }
+
+      // DOT-P1-6: Atomic in-flight concurrency cap check inside BEGIN IMMEDIATE accounting for BOTH
+      // active/ambiguous slices AND this attempt's own width (activeInFlight + attemptSliceCount <= cap)!
+      const attemptSliceCount = Number(
+        db.prepare('SELECT COUNT(*) AS cnt FROM attempt_slices WHERE attempt_id = ?').get(attemptId)?.cnt || 0,
+      );
+      if (!Number.isInteger(attemptSliceCount) || attemptSliceCount < 1 || attemptSliceCount > MAX_SLICES) {
+        throw new GateRefusalError('invalid-attempt-width', attemptId, `Invalid slice count (${attemptSliceCount}) for attempt ${attemptId}`);
+      }
+      if (maxActiveExecutorSlices !== null && maxActiveExecutorSlices !== undefined) {
+        const rawCap = Number(maxActiveExecutorSlices);
+        if (!Number.isInteger(rawCap) || rawCap < 0) {
+          throw new UsageError('maxActiveExecutorSlices must be a non-negative integer');
+        }
+        const effectiveCap = Math.min(rawCap, policy.maxWidth || MAX_SLICES);
+        const activeInFlight = Number(
+          db.prepare(`
+            SELECT COUNT(s.slice_id) AS cnt
+            FROM attempts a
+            JOIN attempt_slices s ON s.attempt_id = a.attempt_id
+            WHERE a.executor = ? AND a.attempt_id != ?
+              AND a.state IN ('SEND_INTENT', 'ACCEPTED', 'UNKNOWN_DELIVERY')
+          `).get(cur.executor, attemptId)?.cnt || 0,
+        );
+        if (effectiveCap === 0 || (activeInFlight + attemptSliceCount) > effectiveCap) {
+          return {
+            exitCode: 6,
+            payload: {
+              ok: false,
+              op: 'permit',
+              sendAllowed: false,
+              reason: 'QUOTA_BAND_CAP',
+              activeCount: activeInFlight,
+              attemptSliceCount,
+              cap: effectiveCap,
+              attemptId,
+              state: cur.state,
+              rev: Number(cur.rev),
+            },
+          };
+        }
+      }
+
       const nextRev = Number(rev) + 1;
-      db.prepare("UPDATE attempts SET state = 'SEND_INTENT', rev = ?, updated_at = ? WHERE attempt_id = ? AND state = 'SEALED' AND rev = ?")
+      const permUpd = db.prepare("UPDATE attempts SET state = 'SEND_INTENT', rev = ?, updated_at = ? WHERE attempt_id = ? AND state = 'SEALED' AND rev = ?")
         .run(nextRev, effectiveNow, attemptId, Number(rev));
+      if (permUpd.changes !== 1) {
+        throw new GateRefusalError('rev-mismatch', attemptId, `Attempt ${attemptId} changed concurrently during permit CAS`);
+      }
       const seq = appendEvent(db, { attemptId, kind: 'SEND_INTENT', sha256: cur.manifest_sha256, at: effectiveNow });
-      const payload = { ok: true, op: 'permit', sendAllowed: true, attemptId, state: 'SEND_INTENT', rev: nextRev, seq };
+      const payload = { ok: true, op: 'permit', sendAllowed: true, attemptId, state: 'SEND_INTENT', sealedWidth: attemptSliceCount, rev: nextRev, seq };
       saveIdempotency(db, requestId, 'permit', reqSha, payload, 0);
       return { exitCode: 0, payload };
     });
@@ -2478,6 +2945,198 @@ function normalizeSliceDigestsInput(sliceDigests) {
   return map;
 }
 
+function readBoundedVerifiedFileSha256(filePath, expectedRoot, label) {
+  const checked = inspectNoReparsePath(filePath, {
+    label,
+    allowMissingTail: false,
+    allowTilde: false,
+    checkPortableSegments: false,
+    expectKind: 'file',
+  });
+  if (!checked.ok) {
+    throw new GateRefusalError(
+      checked.reason === 'not-found' ? 'missing-verified-copy' : 'untrusted-verified-copy',
+      label,
+      checked.detail || `Verified copy "${label}" not found or unsafe`,
+    );
+  }
+  if (!isWithinRoot(checked.canonicalPath, expectedRoot)) {
+    throw new GateRefusalError('untrusted-verified-copy', label, `Verified copy "${label}" escaped verified-copies directory`);
+  }
+  let fd = null;
+  try {
+    const lst = lstatSync(checked.canonicalPath, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new GateRefusalError('untrusted-verified-copy', label, `Verified copy "${label}" must be a regular non-symlink file`);
+    }
+    fd = openSync(checked.canonicalPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+    const fst = fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      throw new GateRefusalError('untrusted-verified-copy', label, `Verified copy "${label}" identity changed during open`);
+    }
+    if (fst.nlink !== 1n) {
+      throw new GateRefusalError('untrusted-verified-copy', label, `Refused hardlinked verified copy "${label}" (nlink=${fst.nlink.toString()})`);
+    }
+    if (fst.size > BigInt(MAX_VERIFIED_COPY_BYTES)) {
+      throw new GateRefusalError('oversized-verified-copy', label, `Verified copy "${label}" exceeds ${MAX_VERIFIED_COPY_BYTES} bytes`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunk = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, (MAX_VERIFIED_COPY_BYTES + 1) - total), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > MAX_VERIFIED_COPY_BYTES) {
+        throw new GateRefusalError('oversized-verified-copy', label, `Verified copy "${label}" grew past ${MAX_VERIFIED_COPY_BYTES} bytes`);
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+    }
+    const fstPost = fstatSync(fd, { bigint: true });
+    if (fstPost.dev !== fst.dev || fstPost.ino !== fst.ino || fstPost.size !== BigInt(total)) {
+      throw new GateRefusalError('untrusted-verified-copy', label, `Verified copy "${label}" mutated during read`);
+    }
+    return sha256Buf(Buffer.concat(chunks, total));
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function verifyTrustedBatchReceipt({
+  canonicalControl,
+  attemptId,
+  cur,
+  orderedPairs,
+  receiptFile = null,
+}) {
+  if (!cur.manifest_sha256 || !SHA256_HEX_RE.test(String(cur.manifest_sha256))) {
+    throw new GateRefusalError('unsealed-attempt-manifest', attemptId, 'Cannot verify batch_valid on an attempt without a sealed manifest_sha256');
+  }
+  const expectedReceiptsDir = path.join(canonicalControl, 'receipts', attemptId);
+  const expectedVerifiedDir = path.join(canonicalControl, 'verified-copies', attemptId);
+  const rawReceiptPath = receiptFile
+    ? path.resolve(String(receiptFile))
+    : path.join(expectedReceiptsDir, 'batch-receipt.json');
+
+  const recCheck = inspectNoReparsePath(rawReceiptPath, {
+    label: '--receipt-file',
+    allowMissingTail: false,
+    allowTilde: false,
+    checkPortableSegments: false,
+    expectKind: 'file',
+  });
+  if (!recCheck.ok) {
+    throw new GateRefusalError(
+      recCheck.reason === 'not-found' ? 'missing-batch-receipt' : 'untrusted-batch-receipt',
+      '--receipt-file',
+      `${recCheck.detail || 'Trusted dot-watch batch-receipt.json not found'} (run dot-watch with --receipt-dir/--verified-dir or pass explicit --manual-reconcile)`,
+    );
+  }
+  if (!isWithinRoot(recCheck.canonicalPath, expectedReceiptsDir)) {
+    throw new GateRefusalError(
+      'untrusted-batch-receipt',
+      '--receipt-file',
+      `Refused: batch receipt must reside strictly inside ${expectedReceiptsDir}`,
+    );
+  }
+
+  const rawText = readBoundedJsonText(recCheck.canonicalPath, '--receipt-file');
+  rejectDuplicateJsonKeys(rawText);
+  let rec;
+  try {
+    rec = JSON.parse(rawText);
+  } catch {
+    throw new GateRefusalError('invalid-batch-receipt', '--receipt-file', 'batch-receipt.json is not valid JSON');
+  }
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    throw new GateRefusalError('invalid-batch-receipt', '--receipt-file', 'batch-receipt.json must be a JSON object');
+  }
+  const recReason = String(rec.reason || rec.result || '');
+  if (rec.exitCode !== 0 || rec.ok !== true || recReason !== 'BATCH_VALID') {
+    throw new GateRefusalError(
+      'receipt-not-valid',
+      '--receipt-file',
+      `Refused batch_valid: trusted batch-receipt.json is not BATCH_VALID (exitCode=${rec.exitCode}, ok=${rec.ok}, reason=${recReason || 'unknown'})`,
+    );
+  }
+  // SB-P2-4: Require explicit published===true, inspectOnly!==true, repairRequired!==true, valid validatorVersion, and complete sliceDigests map!
+  if (rec.published !== true || rec.inspectOnly === true || rec.repairRequired === true) {
+    throw new GateRefusalError(
+      'receipt-not-published',
+      '--receipt-file',
+      `Refused batch_valid: batch-receipt.json must have published===true and inspectOnly!==true (published=${String(rec.published)}, inspectOnly=${String(rec.inspectOnly)})`,
+    );
+  }
+  if (rec.validatorVersion !== undefined && rec.validatorVersion !== 'v1') {
+    throw new GateRefusalError(
+      'receipt-validator-mismatch',
+      '--receipt-file',
+      `Unsupported batch-receipt.json validatorVersion: ${String(rec.validatorVersion)}`,
+    );
+  }
+  const recManifestSha = typeof rec.manifestSha256 === 'string' ? rec.manifestSha256.trim().toLowerCase() : '';
+  if (recManifestSha !== String(cur.manifest_sha256).trim().toLowerCase()) {
+    throw new GateRefusalError(
+      'receipt-manifest-mismatch',
+      attemptId,
+      `batch-receipt.json manifestSha256 "${recManifestSha.slice(0, 12)}" does not match attempt manifest_sha256 "${String(cur.manifest_sha256).slice(0, 12)}"`,
+    );
+  }
+  const recContract = typeof rec.contract === 'string' ? rec.contract.trim().toLowerCase() : '';
+  if (recContract !== String(cur.contract || '').trim().toLowerCase()) {
+    throw new GateRefusalError(
+      'receipt-contract-mismatch',
+      attemptId,
+      `batch-receipt.json contract "${recContract}" does not match attempt contract "${cur.contract}"`,
+    );
+  }
+  if (rec.attemptId !== undefined && rec.attemptId !== null && String(rec.attemptId) !== attemptId) {
+    throw new GateRefusalError(
+      'receipt-attempt-mismatch',
+      attemptId,
+      `batch-receipt.json attemptId "${rec.attemptId}" does not match "${attemptId}"`,
+    );
+  }
+  if (rec.burstId !== undefined && rec.burstId !== null && cur.burst_id && String(rec.burstId) !== cur.burst_id) {
+    throw new GateRefusalError(
+      'receipt-burst-mismatch',
+      attemptId,
+      `batch-receipt.json burstId "${rec.burstId}" does not match "${cur.burst_id}"`,
+    );
+  }
+  if (!rec.sliceDigests || typeof rec.sliceDigests !== 'object' || Array.isArray(rec.sliceDigests)) {
+    throw new GateRefusalError(
+      'receipt-missing-slice-digests',
+      '--receipt-file',
+      'Refused batch_valid: batch-receipt.json missing required sliceDigests map',
+    );
+  }
+
+  for (const [expectedOutput, expectedSha] of orderedPairs) {
+    const recSliceSha = typeof rec.sliceDigests[expectedOutput] === 'string'
+      ? rec.sliceDigests[expectedOutput].trim().toLowerCase()
+      : '';
+    if (!SHA256_HEX_RE.test(recSliceSha) || recSliceSha !== expectedSha) {
+      throw new GateRefusalError(
+        'receipt-slice-digest-mismatch',
+        expectedOutput,
+        `batch-receipt.json digest for "${expectedOutput}" is missing or does not match submitted digest`,
+      );
+    }
+    const verifiedPath = path.join(expectedVerifiedDir, expectedOutput);
+    const actualSha = readBoundedVerifiedFileSha256(verifiedPath, expectedVerifiedDir, expectedOutput);
+    if (actualSha !== expectedSha) {
+      throw new GateRefusalError(
+        'verified-copy-digest-mismatch',
+        expectedOutput,
+        `Verified copy "${expectedOutput}" SHA-256 (${actualSha.slice(0, 12)}) does not match submitted digest (${expectedSha.slice(0, 12)})`,
+      );
+    }
+  }
+}
+
 export function recordReceipt({
   controlDir,
   attemptId,
@@ -2486,6 +3145,10 @@ export function recordReceipt({
   requestId,
   sha256 = null,
   sliceDigests = null,
+  sliceDigestsFile = null,
+  receiptFile = null,
+  manualReconcile = false,
+  actor = null,
   reason = null,
   nowMs = null,
 }) {
@@ -2494,15 +3157,33 @@ export function recordReceipt({
     throw new UsageError(`Invalid --event "${evNorm}". Allowed: ${VALID_RECEIPT_EVENTS.join(', ')}`);
   }
   if (!requestId || !String(requestId).trim()) throw new UsageError('receipt requires --request-id <key>');
+  if (sliceDigests !== null && sliceDigests !== undefined && sliceDigestsFile !== null && sliceDigestsFile !== undefined) {
+    throw new UsageError('Cannot combine --slice-digests with --slice-digests-file');
+  }
+  if (manualReconcile && receiptFile !== null && receiptFile !== undefined) {
+    throw new UsageError('Cannot combine --manual-reconcile with --receipt-file');
+  }
   const canonicalControl = canonicalizeNoReparseAncestors(controlDir, '--queue');
   loadPolicy(canonicalControl);
-  const sliceDigestMap = normalizeSliceDigestsInput(sliceDigests);
+  let effectiveSliceDigests = sliceDigests;
+  if (sliceDigestsFile !== null && sliceDigestsFile !== undefined) {
+    const raw = readBoundedJsonText(String(sliceDigestsFile), '--slice-digests-file');
+    rejectDuplicateJsonKeys(raw);
+    try {
+      effectiveSliceDigests = JSON.parse(raw);
+    } catch {
+      throw new GateRefusalError('invalid-slice-digests', '--slice-digests-file', 'Invalid JSON in --slice-digests-file');
+    }
+  }
+  const sliceDigestMap = normalizeSliceDigestsInput(effectiveSliceDigests);
   const reqSha = sha256Hex(JSON.stringify({
     attemptId,
     event: evNorm,
     rev: Number(rev),
     sha256,
     sliceDigests: sliceDigestMap ? [...sliceDigestMap.entries()].sort((a, b) => a[0].localeCompare(b[0])) : null,
+    receiptFile: receiptFile ? String(receiptFile) : null,
+    manualReconcile: Boolean(manualReconcile),
     reason,
   }));
 
@@ -2513,7 +3194,7 @@ export function recordReceipt({
       const replay = checkIdempotency(db, requestId, 'receipt', reqSha);
       if (replay) return { exitCode: replay.exitCode, payload: { ...replay.payload, replayed: true } };
 
-      const cur = db.prepare('SELECT state, result_state, batch_sha256, rev FROM attempts WHERE attempt_id = ?').get(attemptId);
+      const cur = db.prepare('SELECT state, result_state, batch_sha256, rev, manifest_sha256, contract, burst_id FROM attempts WHERE attempt_id = ?').get(attemptId);
       if (!cur) throw new UsageError(`Attempt not found: ${attemptId}`);
       if (Number(cur.rev) !== Number(rev)) {
         throw new GateRefusalError('rev-mismatch', attemptId, `CAS rev mismatch for ${attemptId}: expected ${cur.rev}, got ${rev}`);
@@ -2589,6 +3270,15 @@ export function recordReceipt({
           if (cur.batch_sha256 && cur.batch_sha256.toLowerCase() !== canonicalEnvelopeSha) {
             throw new GateRefusalError('conflicting-batch-receipt', attemptId, 'Conflicting batch_valid digest against previously recorded receipt');
           }
+          if (!manualReconcile) {
+            verifyTrustedBatchReceipt({
+              canonicalControl,
+              attemptId,
+              cur,
+              orderedPairs,
+              receiptFile,
+            });
+          }
           for (const sr of sliceRows) {
             const entry = sliceDigestMap.get(normalizeOutputKey(sr.expected_output));
             db.prepare('UPDATE attempt_slices SET output_sha256 = ? WHERE attempt_id = ? AND slice_id = ?').run(entry.sha256, attemptId, sr.slice_id);
@@ -2611,6 +3301,15 @@ export function recordReceipt({
           }
           if (sliceRows[0].output_sha256 && sliceRows[0].output_sha256.toLowerCase() !== cleanSha) {
             throw new GateRefusalError('conflicting-slice-digest', sliceRows[0].expected_output, 'Conflicting output_sha256 for slice');
+          }
+          if (!manualReconcile) {
+            verifyTrustedBatchReceipt({
+              canonicalControl,
+              attemptId,
+              cur,
+              orderedPairs: [[sliceRows[0].expected_output, cleanSha]],
+              receiptFile,
+            });
           }
           nextBatchSha = cleanSha;
           db.prepare('UPDATE attempt_slices SET output_sha256 = ? WHERE attempt_id = ? AND slice_id = ?').run(cleanSha, attemptId, sliceRows[0].slice_id);
@@ -2675,7 +3374,10 @@ export function recordReceipt({
         }
       }
 
-      const seq = appendEvent(db, { attemptId, kind: evNorm.toUpperCase(), reason, sha256: nextBatchSha || sha256, at: effectiveNow });
+      const eventReason = manualReconcile
+        ? `manual_reconcile${actor ? `:actor=${String(actor).trim()}` : ''}${reason ? `:reason=${String(reason).trim()}` : ''}`
+        : reason;
+      const seq = appendEvent(db, { attemptId, kind: evNorm.toUpperCase(), reason: eventReason, sha256: nextBatchSha || sha256, at: effectiveNow });
       const payload = {
         ok: exitCode === 0,
         op: 'receipt',
@@ -2684,6 +3386,7 @@ export function recordReceipt({
         state: nextState,
         resultState: nextResultState,
         ...(nextBatchSha ? { batchSha256: nextBatchSha } : {}),
+        ...(manualReconcile ? { manualReconcile: true, ...(actor ? { actor: String(actor).trim() } : {}) } : {}),
         ...(evNorm === 'blocked' ? { failedJobs } : {}),
         rev: nextRev,
         seq,
@@ -2935,9 +3638,9 @@ const ALLOWED_FLAGS_BY_CMD = Object.freeze({
   init: new Set(['--repo', '--local-out', '--control-dir', '--deny-glob', '--needle-file', '--json']),
   enqueue: new Set(['--queue', '--control-dir', '--job', '--request-id', '--allow-heavy', '--now-ms', '--json']),
   'pop-burst': new Set(['--queue', '--control-dir', '--max-slots', '--executor', '--dry-run', '--now-ms', '--json']),
-  stage: new Set(['--queue', '--control-dir', '--attempt', '--rev', '--now-ms', '--json']),
+  stage: new Set(['--queue', '--control-dir', '--attempt', '--rev', '--stage-dir', '--now-ms', '--json']),
   permit: new Set(['--queue', '--control-dir', '--attempt', '--rev', '--request-id', '--now-ms', '--json']),
-  receipt: new Set(['--queue', '--control-dir', '--attempt', '--event', '--rev', '--request-id', '--sha256', '--slice-digests', '--reason', '--now-ms', '--json']),
+  receipt: new Set(['--queue', '--control-dir', '--attempt', '--event', '--rev', '--request-id', '--sha256', '--slice-digests', '--slice-digests-file', '--receipt-file', '--manual-reconcile', '--actor', '--reason', '--now-ms', '--json']),
   ack: new Set(['--queue', '--control-dir', '--attempt', '--sha256', '--consumer', '--rev', '--now-ms', '--json']),
   status: new Set(['--queue', '--control-dir', '--since', '--json']),
   pause: new Set(['--queue', '--control-dir', '--reason', '--rev', '--now-ms', '--json']),
@@ -2964,9 +3667,14 @@ export function parseArgs(argv) {
     dryRun: false,
     attempt: null,
     rev: null,
+    stageDir: null,
     event: null,
     sha256: null,
     sliceDigests: null,
+    sliceDigestsFile: null,
+    receiptFile: null,
+    manualReconcile: false,
+    actor: null,
     reason: '',
     consumer: null,
     since: 0,
@@ -3003,6 +3711,7 @@ export function parseArgs(argv) {
     if (arg === '--json') { opts.json = true; continue; }
     if (arg === '--dry-run') { opts.dryRun = true; continue; }
     if (arg === '--allow-heavy') { opts.allowHeavy = true; continue; }
+    if (arg === '--manual-reconcile') { opts.manualReconcile = true; continue; }
     if (arg === '--control-dir') { opts.controlDir = needVal('--control-dir'); continue; }
     if (arg === '--queue') { opts.queue = needVal('--queue'); continue; }
     if (arg === '--repo') { opts.repo = needVal('--repo'); continue; }
@@ -3023,10 +3732,14 @@ export function parseArgs(argv) {
     if (arg === '--executor') { opts.executor = needVal('--executor'); continue; }
     if (arg === '--attempt') { opts.attempt = needVal('--attempt'); continue; }
     if (arg === '--rev') { opts.rev = Number(needVal('--rev')); continue; }
+    if (arg === '--stage-dir') { opts.stageDir = needVal('--stage-dir'); continue; }
     if (arg === '--event') { opts.event = needVal('--event'); continue; }
     if (arg === '--sha256') { opts.sha256 = needVal('--sha256'); continue; }
     if (arg === '--slice-digests') { opts.sliceDigests = needVal('--slice-digests'); continue; }
+    if (arg === '--slice-digests-file') { opts.sliceDigestsFile = needVal('--slice-digests-file'); continue; }
+    if (arg === '--receipt-file') { opts.receiptFile = needVal('--receipt-file'); continue; }
     if (arg === '--reason') { opts.reason = needVal('--reason'); continue; }
+    if (arg === '--actor') { opts.actor = needVal('--actor'); continue; }
     if (arg === '--consumer') { opts.consumer = needVal('--consumer'); continue; }
     if (arg === '--since') {
       const s = Number(needVal('--since'));
@@ -3056,9 +3769,9 @@ function usageText() {
     '  init       --repo <dir> --local-out <dir> [--control-dir <dir>] [--deny-glob <csv>] [--needle-file <path>] [--json]',
     '  enqueue    --queue <dir> --job <file.json> --request-id <key> [--allow-heavy] [--json]',
     '  pop-burst  --queue <dir> [--max-slots 3] [--dry-run] [--json]',
-    '  stage      --queue <dir> --attempt <id> --rev <n> [--json]',
+    '  stage      --queue <dir> --attempt <id> --rev <n> [--stage-dir <disjoint-empty-dir>] [--json]',
     '  permit     --queue <dir> --attempt <id> --rev <n> --request-id <key> [--json]',
-    '  receipt    --queue <dir> --attempt <id> --event <ev> --rev <n> --request-id <key> [--sha256 H] [--slice-digests JSON|file] [--reason R] [--json]',
+    '  receipt    --queue <dir> --attempt <id> --event <ev> --rev <n> --request-id <key> [--sha256 H] [--slice-digests JSON|file | --slice-digests-file <file.json>] [--receipt-file <batch-receipt.json> | --manual-reconcile] [--reason R] [--json]',
     '  ack        --queue <dir> --attempt <id> --sha256 <hex> --consumer <name> --rev <n> [--json]',
     '  status     --queue <dir> [--since <seq>] [--json]',
     '  pause      --queue <dir> [--reason <text>] --rev <n> [--json]',
@@ -3105,7 +3818,7 @@ export function runCli(argv = process.argv.slice(2)) {
         break;
       case 'stage':
         if (!qDir || !opts.attempt || !Number.isInteger(opts.rev)) throw new UsageError('stage requires --queue, --attempt, --rev');
-        res = stageAttempt({ controlDir: qDir, attemptId: opts.attempt, rev: opts.rev, nowMs });
+        res = stageAttempt({ controlDir: qDir, attemptId: opts.attempt, rev: opts.rev, stageDir: opts.stageDir, nowMs });
         break;
       case 'permit':
         if (!qDir || !opts.attempt || !Number.isInteger(opts.rev)) throw new UsageError('permit requires --queue, --attempt, --rev, --request-id');
@@ -3121,6 +3834,10 @@ export function runCli(argv = process.argv.slice(2)) {
           requestId: opts.requestId,
           sha256: opts.sha256,
           sliceDigests: opts.sliceDigests,
+          sliceDigestsFile: opts.sliceDigestsFile,
+          receiptFile: opts.receiptFile,
+          manualReconcile: opts.manualReconcile,
+          actor: opts.actor || null,
           reason: opts.reason || null,
           nowMs,
         });

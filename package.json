@@ -1,6 +1,6 @@
 {
   "name": "@vladimir-human/dot-harness",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Local zero-dependency Node >=24.15.0 CLI and Agent Skill for working with all GPT models through OpenAI Dots (chatgpt.com/dots) parallel subagents via manual handoff (or any reviewer): secret-screened packs, SQLite WAL queue, watcher, and SHA-256 citation verification. Unofficial independent project; not affiliated with OpenAI or Graphviz.",
   "type": "module",
   "license": "MIT",
