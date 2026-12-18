@@ -1510,3 +1510,236 @@ test('Compact host-derived evidenceSummary distinguishes fresh rooted, unrooted,
   assert.equal(reuseUnrooted.evidenceSummary?.artifactBasis, 'reused-verified-copy');
   assert.equal(reuseUnrooted.evidenceSummary?.rootEvidence, 'not-requested');
 });
+
+test('Restart reuse enforces allowCrlf policy parity on unrooted & legacy receipts without mutating batch-receipt.json', async () => {
+  // 1) CRLF report published with allowCrlf=true: cold vs unrooted/rooted restart MUST agree under allowCrlf=false and legacy receipt!
+  const fxCrlf = makeFixture('restart-allow-crlf');
+  const aMeta = fxCrlf.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const crlfRep = [
+    `checked: ${aMeta.rel}`,
+    'not checked: none',
+    `See \`${aMeta.rel}:1\` (sha256=${aMeta.sha256Short}).`,
+    END_OF_REPORT_MARKER,
+    '',
+  ].join('\r\n');
+  writeFileSync(path.join(fxCrlf.reportDir, 'slice-1.md'), crlfRep, 'utf8');
+
+  const firstAllowCrlf = await watchDotBurst({
+    manifestPath: fxCrlf.staged.manifestPath,
+    reportDir: fxCrlf.reportDir,
+    receiptDir: fxCrlf.receiptDir,
+    verifiedDir: fxCrlf.verifiedDir,
+    rootDir: fxCrlf.repo,
+    allowCrlf: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(firstAllowCrlf.exitCode, 0, JSON.stringify(firstAllowCrlf));
+  assert.equal(firstAllowCrlf.allowCrlf, true);
+
+  const crlfReceiptPath = path.join(fxCrlf.receiptDir, 'batch-receipt.json');
+  const crlfReceiptOrigBytes = readFileSync(crlfReceiptPath);
+  const crlfReceiptJson = JSON.parse(crlfReceiptOrigBytes.toString('utf8'));
+  assert.equal(crlfReceiptJson.allowCrlf, true, 'batch-receipt.json must record normalized allowCrlf boolean');
+
+  // Cold strict-LF run on same CRLF bytes -> exit 2 HYGIENE_OR_CONTRACT_FAIL (crlf-not-allowed).
+  const coldStrictLf = await watchDotBurst({
+    manifestPath: fxCrlf.staged.manifestPath,
+    reportDir: fxCrlf.reportDir,
+    receiptDir: path.join(fxCrlf.base, 'cold-strict', 'receipts'),
+    verifiedDir: path.join(fxCrlf.base, 'cold-strict', 'verified'),
+    allowCrlf: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(coldStrictLf.exitCode, 2, JSON.stringify(coldStrictLf));
+  assert.equal(coldStrictLf.reason, 'HYGIENE_OR_CONTRACT_FAIL');
+
+  // Unrooted restart with allowCrlf=true -> compatible reuse (exit 0).
+  const reuseAllowCrlf = await watchDotBurst({
+    manifestPath: fxCrlf.staged.manifestPath,
+    reportDir: fxCrlf.reportDir,
+    receiptDir: fxCrlf.receiptDir,
+    verifiedDir: fxCrlf.verifiedDir,
+    allowCrlf: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(reuseAllowCrlf.exitCode, 0, JSON.stringify(reuseAllowCrlf));
+  assert.equal(reuseAllowCrlf.reusedVerifiedBatch, true);
+  assert.deepEqual(readFileSync(crlfReceiptPath), crlfReceiptOrigBytes);
+
+  // Unrooted restart with allowCrlf=false -> MUST re-validate verified copy read-only and reject CRLF identically to cold!
+  const unrootedStrictLf = await watchDotBurst({
+    manifestPath: fxCrlf.staged.manifestPath,
+    reportDir: fxCrlf.reportDir,
+    receiptDir: fxCrlf.receiptDir,
+    verifiedDir: fxCrlf.verifiedDir,
+    allowCrlf: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(unrootedStrictLf.exitCode, coldStrictLf.exitCode, `Unrooted strict-LF restart must match cold: ${JSON.stringify(unrootedStrictLf)}`);
+  assert.equal(unrootedStrictLf.reason, 'HYGIENE_OR_CONTRACT_FAIL');
+  assert.equal(unrootedStrictLf.ok, false);
+  assert.equal(unrootedStrictLf.reusedVerifiedBatch, true);
+  assert.equal(unrootedStrictLf.hardFailures?.some((h) => h.reason === 'crlf-not-allowed'), true, JSON.stringify(unrootedStrictLf.hardFailures));
+  assert.deepEqual(readFileSync(crlfReceiptPath), crlfReceiptOrigBytes, 'Historical batch-receipt.json must not be mutated on policy re-evaluation');
+
+  // Legacy receipt (allowCrlf omitted) with CRLF verified copy -> unrooted strict-LF restart MUST still reject CRLF!
+  const legacyCrlfReceipt = structuredClone(crlfReceiptJson);
+  delete legacyCrlfReceipt.allowCrlf;
+  const legacyBytes = Buffer.from(`${JSON.stringify(legacyCrlfReceipt, null, 2)}\n`, 'utf8');
+  writeFileSync(crlfReceiptPath, legacyBytes);
+  const legacyUnrootedStrictLf = await watchDotBurst({
+    manifestPath: fxCrlf.staged.manifestPath,
+    reportDir: fxCrlf.reportDir,
+    receiptDir: fxCrlf.receiptDir,
+    verifiedDir: fxCrlf.verifiedDir,
+    allowCrlf: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(legacyUnrootedStrictLf.exitCode, 2, JSON.stringify(legacyUnrootedStrictLf));
+  assert.equal(legacyUnrootedStrictLf.reason, 'HYGIENE_OR_CONTRACT_FAIL');
+  assert.equal(legacyUnrootedStrictLf.hardFailures?.some((h) => h.reason === 'crlf-not-allowed'), true);
+  assert.deepEqual(readFileSync(crlfReceiptPath), legacyBytes, 'Legacy batch-receipt.json must stay immutable');
+
+  // LF-only report published with allowCrlf=true: unrooted restart with allowCrlf=false re-validates read-only and PASSES (matches cold)!
+  const fxLf = makeFixture('restart-lf-tighten');
+  const lfMeta = fxLf.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const lfRep = `checked: ${lfMeta.rel}\nnot checked: none\nSee \`${lfMeta.rel}:1\` (sha256=${lfMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxLf.reportDir, 'slice-1.md'), lfRep, 'utf8');
+  const lfInit = await watchDotBurst({
+    manifestPath: fxLf.staged.manifestPath,
+    reportDir: fxLf.reportDir,
+    receiptDir: fxLf.receiptDir,
+    verifiedDir: fxLf.verifiedDir,
+    allowCrlf: true,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(lfInit.exitCode, 0, JSON.stringify(lfInit));
+  assert.equal(lfInit.allowCrlf, true);
+  const lfReceiptPath = path.join(fxLf.receiptDir, 'batch-receipt.json');
+  const lfReceiptOrig = readFileSync(lfReceiptPath);
+
+  const lfTightenRestart = await watchDotBurst({
+    manifestPath: fxLf.staged.manifestPath,
+    reportDir: fxLf.reportDir,
+    receiptDir: fxLf.receiptDir,
+    verifiedDir: fxLf.verifiedDir,
+    allowCrlf: false,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(lfTightenRestart.exitCode, 0, JSON.stringify(lfTightenRestart));
+  assert.equal(lfTightenRestart.reason, 'BATCH_VALID');
+  assert.equal(lfTightenRestart.reusedVerifiedBatch, true);
+  assert.equal(lfTightenRestart.allowCrlf, false);
+  assert.deepEqual(readFileSync(lfReceiptPath), lfReceiptOrig);
+});
+
+test('Restart reuse enforces exact 1-to-1 sliceDigests keys and rejects extra rogue keys', async () => {
+  const fxExtra = makeFixture('restart-extra-slice-digest');
+  const exMeta = fxExtra.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const exRep = `checked: ${exMeta.rel}\nnot checked: none\nSee \`${exMeta.rel}:1\` (sha256=${exMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxExtra.reportDir, 'slice-1.md'), exRep, 'utf8');
+  const exInit = await watchDotBurst({
+    manifestPath: fxExtra.staged.manifestPath,
+    reportDir: fxExtra.reportDir,
+    receiptDir: fxExtra.receiptDir,
+    verifiedDir: fxExtra.verifiedDir,
+    rootDir: fxExtra.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(exInit.exitCode, 0, JSON.stringify(exInit));
+  const exReceiptPath = path.join(fxExtra.receiptDir, 'batch-receipt.json');
+  const exReceiptObj = JSON.parse(readFileSync(exReceiptPath, 'utf8'));
+  const rogueReceiptObj = structuredClone(exReceiptObj);
+  rogueReceiptObj.sliceDigests['injected-rogue.md'] = 'f'.repeat(64);
+  writeFileSync(exReceiptPath, `${JSON.stringify(rogueReceiptObj, null, 2)}\n`, 'utf8');
+
+  for (const rootOpt of [null, fxExtra.repo]) {
+    const rogueRes = await watchDotBurst({
+      manifestPath: fxExtra.staged.manifestPath,
+      reportDir: fxExtra.reportDir,
+      receiptDir: fxExtra.receiptDir,
+      verifiedDir: fxExtra.verifiedDir,
+      rootDir: rootOpt,
+      scanMs: 25,
+      settleMs: 50,
+      allowShortSettle: true,
+      timeoutSec: 5,
+    });
+    assert.equal(rogueRes.exitCode, 2, `Extra sliceDigests key must fail closed (root=${Boolean(rootOpt)}): ${JSON.stringify(rogueRes)}`);
+    assert.equal(rogueRes.reason, 'RECONCILE_REQUIRED');
+    assert.equal(rogueRes.hardFailures?.some((h) => h.file === 'injected-rogue.md' && h.reason === 'reconcile-required'), true, JSON.stringify(rogueRes.hardFailures));
+  }
+});
+
+test('Restart reuse never flattens non-clean historical evidenceSummary into not-requested when unrooted', async () => {
+  const fxEv = makeFixture('restart-nonclean-evidence');
+  const evMeta = fxEv.staged.manifest.files.find((f) => f.rel === 'src/a.mjs');
+  const evRep = `checked: ${evMeta.rel}\nnot checked: none\nSee \`${evMeta.rel}:1\` (sha256=${evMeta.sha256Short}).\n${END_OF_REPORT_MARKER}\n`;
+  writeFileSync(path.join(fxEv.reportDir, 'slice-1.md'), evRep, 'utf8');
+  const evInit = await watchDotBurst({
+    manifestPath: fxEv.staged.manifestPath,
+    reportDir: fxEv.reportDir,
+    receiptDir: fxEv.receiptDir,
+    verifiedDir: fxEv.verifiedDir,
+    rootDir: fxEv.repo,
+    scanMs: 25,
+    settleMs: 50,
+    allowShortSettle: true,
+    timeoutSec: 5,
+  });
+  assert.equal(evInit.exitCode, 0, JSON.stringify(evInit));
+  const evReceiptPath = path.join(fxEv.receiptDir, 'batch-receipt.json');
+  const evReceiptObj = JSON.parse(readFileSync(evReceiptPath, 'utf8'));
+
+  for (const priorStatus of ['drifted', 'failed', 'not-observed']) {
+    const modEvReceipt = structuredClone(evReceiptObj);
+    modEvReceipt.evidenceSummary = {
+      checker: 'local-host',
+      artifactBasis: 'settled-verified-copy',
+      rootEvidence: priorStatus,
+      observedAt: new Date().toISOString(),
+    };
+    const modBytes = Buffer.from(`${JSON.stringify(modEvReceipt, null, 2)}\n`, 'utf8');
+    writeFileSync(evReceiptPath, modBytes);
+    const unrootedNonClean = await watchDotBurst({
+      manifestPath: fxEv.staged.manifestPath,
+      reportDir: fxEv.reportDir,
+      receiptDir: fxEv.receiptDir,
+      verifiedDir: fxEv.verifiedDir,
+      rootDir: null,
+      scanMs: 25,
+      settleMs: 50,
+      allowShortSettle: true,
+      timeoutSec: 5,
+    });
+    assert.equal(unrootedNonClean.exitCode, 0, JSON.stringify(unrootedNonClean));
+    assert.equal(unrootedNonClean.evidenceSummary?.artifactBasis, 'reused-verified-copy');
+    assert.equal(unrootedNonClean.evidenceSummary?.rootEvidence, 'historical-artifact-only', `prior=${priorStatus} must not flatten to not-requested`);
+    assert.equal(unrootedNonClean.evidenceSummary?.historicalRootEvidence, priorStatus);
+    assert.deepEqual(readFileSync(evReceiptPath), modBytes);
+  }
+});

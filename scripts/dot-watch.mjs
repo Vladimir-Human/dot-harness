@@ -397,6 +397,7 @@ export async function watchDotBurst({
   if (!VALID_CONTRACTS.includes(effectiveContract)) {
     throw new Error(`Invalid contract "${effectiveContract}". Allowed: ${VALID_CONTRACTS.join(', ')}`);
   }
+  const effectiveAllowCrlf = Boolean(allowCrlf) && effectiveContract !== 'heal-v2';
 
   // A-O-07: Publishing verified copies REQUIRES --receipt-dir (lease + terminal receipt); no unreceipted publishing!
   if (!once && verifiedDir && !receiptDir) {
@@ -904,7 +905,7 @@ export async function watchDotBurst({
         manifest,
         rootDir: canonicalRoot,
         contract: effectiveContract,
-        allowCrlf,
+        allowCrlf: effectiveAllowCrlf,
         allowedSliceFiles,
         strictSchema,
       });
@@ -1192,7 +1193,7 @@ export async function watchDotBurst({
       rootDir: canonicalRoot,
       maxFileBytes,
       contract: effectiveContract,
-      allowCrlf,
+      allowCrlf: effectiveAllowCrlf,
       strictSchema,
     });
 
@@ -1424,6 +1425,7 @@ export async function watchDotBurst({
       manifestSha256,
       contract: effectiveContract,
       strictSchema: Boolean(strictSchema),
+      allowCrlf: effectiveAllowCrlf,
       published: batchPublished,
       inspectOnly: Boolean(once),
       sliceDigests,
@@ -1553,7 +1555,8 @@ export async function watchDotBurst({
           && (!strictSchema || priorBatch.strictSchema === true)
           && (priorBatch.attemptId ?? null) === (manifest.attemptId ?? null)
           && priorBatch.sliceDigests
-          && typeof priorBatch.sliceDigests === 'object';
+          && typeof priorBatch.sliceDigests === 'object'
+          && !Array.isArray(priorBatch.sliceDigests);
 
         if (matchesTuple) {
           let allCopiesVerified = true;
@@ -1590,8 +1593,19 @@ export async function watchDotBurst({
                 allCopiesVerified = false;
               }
             }
+            for (const key of Object.keys(priorBatch.sliceDigests)) {
+              if (!expectedSet.has(key)) {
+                reconcileFailures.push({
+                  file: key,
+                  reason: 'reconcile-required',
+                  detail: `Committed batch-receipt.json contains unexpected sliceDigests key "${key}"`,
+                });
+                allCopiesVerified = false;
+              }
+            }
             for (const fileName of expectedOutputs) {
-              const expectedSha = String(priorBatch.sliceDigests[fileName] || '').trim().toLowerCase();
+              const rawDigest = Object.hasOwn(priorBatch.sliceDigests, fileName) ? priorBatch.sliceDigests[fileName] : '';
+              const expectedSha = typeof rawDigest === 'string' ? rawDigest.trim().toLowerCase() : '';
               if (!SHA256_HEX_RE.test(expectedSha)) {
                 reconcileFailures.push({
                   file: fileName,
@@ -1618,24 +1632,108 @@ export async function watchDotBurst({
             const historicalVerifiedAt = typeof priorBatch.verifiedAt === 'string' ? priorBatch.verifiedAt : null;
 
             if (!canonicalRoot) {
-              // Unrooted restart reuse is explicitly artifact-only: preserve historical receipt without claiming fresh root validation.
+              // Unrooted restart reuse is explicitly artifact-only: preserve historical receipt without claiming fresh root validation,
+              // never flatten non-clean historical rootEvidence (e.g. 'drifted'/'failed') into 'not-requested',
+              // and re-validate committed verified copies read-only whenever recorded/legacy allowCrlf is incompatible with current policy.
               const priorEv = priorBatch.evidenceSummary && typeof priorBatch.evidenceSummary === 'object' && !Array.isArray(priorBatch.evidenceSummary)
                 ? priorBatch.evidenceSummary
                 : null;
-              const unrootedRootEvidence = priorEv && typeof priorEv.rootEvidence === 'string'
-                ? (priorEv.rootEvidence === 'cited-anchors-checked' ? 'historical-only' : 'not-requested')
-                : 'not-recorded';
-              committedReuseResult = {
-                ...priorBatch,
-                reusedVerifiedBatch: true,
-                historicalVerifiedAt,
-                observedAt: reuseObservedAt,
-                evidenceSummary: buildEvidenceSummary({
-                  artifactBasis: 'reused-verified-copy',
-                  rootEvidence: unrootedRootEvidence,
+              let unrootedRootEvidence = 'not-recorded';
+              let historicalRootEvidence = null;
+              if (priorEv && typeof priorEv.rootEvidence === 'string' && priorEv.rootEvidence.trim()) {
+                const priorRootEv = priorEv.rootEvidence.trim();
+                if (priorRootEv === 'cited-anchors-checked') {
+                  unrootedRootEvidence = 'historical-only';
+                } else if (priorRootEv === 'not-requested') {
+                  unrootedRootEvidence = 'not-requested';
+                } else {
+                  unrootedRootEvidence = 'historical-artifact-only';
+                  historicalRootEvidence = priorRootEv;
+                }
+              }
+
+              const priorAllowCrlf = typeof priorBatch.allowCrlf === 'boolean' ? priorBatch.allowCrlf : null;
+              const allowCrlfCompatible = priorAllowCrlf !== null && (!priorAllowCrlf || effectiveAllowCrlf);
+
+              if (allowCrlfCompatible) {
+                committedReuseResult = {
+                  ...priorBatch,
+                  reusedVerifiedBatch: true,
+                  historicalVerifiedAt,
                   observedAt: reuseObservedAt,
-                }),
-              };
+                  evidenceSummary: buildEvidenceSummary({
+                    artifactBasis: 'reused-verified-copy',
+                    rootEvidence: unrootedRootEvidence,
+                    observedAt: reuseObservedAt,
+                    historicalRootEvidence,
+                  }),
+                };
+              } else {
+                let revalBatch = null;
+                try {
+                  revalBatch = triageDotReportDir({
+                    reportDir: canonicalVerifiedDir,
+                    manifest,
+                    rootDir: null,
+                    maxFileBytes,
+                    contract: effectiveContract,
+                    allowCrlf: effectiveAllowCrlf,
+                    strictSchema,
+                  });
+                } catch (revalErr) {
+                  reconcileFailures.push({
+                    file: '--verified-dir',
+                    reason: 'policy-revalidation-failed',
+                    detail: `Failed re-evaluating committed verified copies under current policy (${revalErr?.message || 'ERR'})`,
+                  });
+                }
+
+                if (revalBatch) {
+                  let copiesStillMatch = true;
+                  for (const fileName of expectedOutputs) {
+                    const expectedSha = String(priorBatch.sliceDigests[fileName] || '').trim().toLowerCase();
+                    const revalFile = revalBatch.files.find((f) => f.file === fileName);
+                    if (!revalFile || !revalFile.present || revalFile.sha256 !== expectedSha) {
+                      reconcileFailures.push({
+                        file: fileName,
+                        reason: 'reconcile-required',
+                        detail: `Committed verified copy "${fileName}" changed during read-only policy re-evaluation`,
+                      });
+                      copiesStillMatch = false;
+                    }
+                  }
+                  if (copiesStillMatch && reconcileFailures.length === 0) {
+                    const disp = classifyBatchDisposition(revalBatch, { separateDrift });
+                    const { hardFailures: _dropPriorHard, ...priorBase } = priorBatch;
+                    void _dropPriorHard;
+                    const revalHardFailures = Array.isArray(revalBatch.hardFailures) ? revalBatch.hardFailures : [];
+                    committedReuseResult = {
+                      ...priorBase,
+                      exitCode: disp.exitCode,
+                      ok: disp.exitCode === 0,
+                      deliveryOk: revalBatch.deliveryOk,
+                      taskDisposition: revalBatch.taskDisposition,
+                      reason: disp.reason,
+                      published: priorBatch.published === true,
+                      strictSchema: Boolean(strictSchema),
+                      allowCrlf: effectiveAllowCrlf,
+                      reusedVerifiedBatch: true,
+                      policyReevaluated: true,
+                      historicalVerifiedAt,
+                      verifiedAt: historicalVerifiedAt,
+                      observedAt: reuseObservedAt,
+                      ...(revalHardFailures.length > 0 ? { hardFailures: revalHardFailures } : {}),
+                      batch: revalBatch,
+                      evidenceSummary: buildEvidenceSummary({
+                        artifactBasis: 'reused-verified-copy',
+                        rootEvidence: unrootedRootEvidence,
+                        observedAt: reuseObservedAt,
+                        historicalRootEvidence,
+                      }),
+                    };
+                  }
+                }
+              }
             } else {
               // Rooted restart reuse: evaluate live --root read-only against committed verified copies + pinned manifest
               // using the exact same pure disposition rules as fresh acceptance, WITHOUT mutating historical batch-receipt.json!
@@ -1647,7 +1745,7 @@ export async function watchDotBurst({
                   rootDir: canonicalRoot,
                   maxFileBytes,
                   contract: effectiveContract,
-                  allowCrlf,
+                  allowCrlf: effectiveAllowCrlf,
                   strictSchema,
                 });
               } catch (liveErr) {
@@ -1688,6 +1786,7 @@ export async function watchDotBurst({
                     reason: disp.reason,
                     published: priorBatch.published === true,
                     strictSchema: Boolean(strictSchema),
+                    allowCrlf: effectiveAllowCrlf,
                     reusedVerifiedBatch: true,
                     historicalVerifiedAt,
                     verifiedAt: historicalVerifiedAt,

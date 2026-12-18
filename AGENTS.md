@@ -11,7 +11,7 @@
 - **Zero dependencies:** keep `"dependencies": {}` explicitly in `package.json`; `devDependencies`, `optionalDependencies`, `peerDependencies`, and `bundledDependencies` must stay absent or `{}`. Node built-ins only.
 - **Offline trust boundary:** local files only; never read browser cookies/`auth.json`, probe provider quotas, or scrape remote endpoints.
 - **CLI exit codes (`0`–`6`):** `0` ok, `1` usage/I/O/clipboard error, `2` policy/security/contract/tamper failure, `3` `DRIFT_ONLY`, `4` partial/timeout, `5` `UNKNOWN_DELIVERY` / unconfirmed permit replay, `6` `HOLD` / `WATCH_BUSY`. Do not change silently.
-- **Tarball allowlist:** keep repo-only files (`tests/`, `AGENTS.md`, `REVIEW.md`, `.github/`) outside `package.json#files` and `.github/workflows/ci.yml` exact-case allowlists.
+- **Tarball allowlist:** keep repo-only files (`tests/`, `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `.github/`) outside `package.json#files` and `.github/workflows/ci.yml` exact-case allowlists.
 
 ## 3-OS Portability Traps
 - **Path containment (`lib/paths.mjs`):** never write ad-hoc symlink walks; preserve macOS depth-1 system symlinks (`/var`, `/tmp`, `/etc`) while rejecting symlinks/junctions below depth 1, hard links (`nlink !== 1`), and Win32 reserved names across all OSes.

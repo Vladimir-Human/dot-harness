@@ -2340,11 +2340,13 @@ export function buildEvidenceSummary({
   artifactBasis = 'inspected-only',
   rootEvidence = 'not-recorded',
   observedAt = new Date().toISOString(),
+  historicalRootEvidence = null,
 } = {}) {
   return {
     checker: 'local-host',
     artifactBasis,
     rootEvidence,
+    ...(historicalRootEvidence ? { historicalRootEvidence } : {}),
     observedAt,
   };
 }
