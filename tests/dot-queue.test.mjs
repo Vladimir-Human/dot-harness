@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -610,10 +610,10 @@ test('enforces requiredWidth against chosen count, concurrent 2-process pop-burs
   assert.equal(replayAfterBv.sendAllowed, false);
   assert.equal(replayAfterBv.resultState, 'BATCH_VALID');
 
-  // Two large-task jobs (~1,500 B each) do NOT coalesce into an >4,096 B compact prompt — pop-burst selects 1 slice cleanly and stages exit 0!
+  // Two large-task jobs (~925 B each, fitting individually <=4,096 B across Linux/Windows/macOS tmpdir lengths) do NOT coalesce into an >4,096 B compact prompt — pop-burst selects 1 slice cleanly and stages exit 0!
   const fxPromptBudget = makeEnv('prompt-budget');
   assert.equal(runQueue(['init', '--control-dir', fxPromptBudget.controlDir, '--repo', fxPromptBudget.repo, '--local-out', fxPromptBudget.localOut, '--json']).status, 0);
-  const bigTask = 'Audit boundary conditions carefully. '.repeat(35);
+  const bigTask = 'Audit boundary conditions carefully. '.repeat(25);
   const jPb1 = writeJob(fxPromptBudget.base, 'j-pb1.json', { projectId: 'pb', scopeId: '1', task: `A ${bigTask}`, consumer: 'c', files: ['src/a.mjs'] });
   const jPb2 = writeJob(fxPromptBudget.base, 'j-pb2.json', { projectId: 'pb', scopeId: '2', task: `B ${bigTask}`, consumer: 'c', files: ['src/b.mjs'] });
   assert.equal(runQueue(['enqueue', '--queue', fxPromptBudget.controlDir, '--job', jPb1, '--request-id', 'pb-1', '--json']).status, 0);
@@ -785,7 +785,8 @@ test('DOT-08/SHIM-01 regressions: stage --stage-dir enforces strict disjointness
   const okStg = runQueue(['stage', '--queue', fx.controlDir, '--attempt', pop.attemptId, '--rev', String(pop.rev), '--stage-dir', disjointStage, '--json']);
   assert.equal(okStg.status, 0, okStg.stderr);
   const stgJson = JSON.parse(okStg.stdout);
-  assert.equal(path.resolve(stgJson.stageDir), path.resolve(disjointStage));
+  const canonicalRealpath = realpathSync.native || realpathSync;
+  assert.equal(canonicalRealpath(stgJson.stageDir), canonicalRealpath(disjointStage));
   const exportedEntries = readdirSync(disjointStage);
   assert.ok(exportedEntries.some((f) => f.endsWith('-manifest.json')), `Missing manifest in ${JSON.stringify(exportedEntries)}`);
   assert.ok(exportedEntries.some((f) => f.includes('-pack-')), `Missing packs in ${JSON.stringify(exportedEntries)}`);
