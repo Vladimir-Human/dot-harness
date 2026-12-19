@@ -1,6 +1,6 @@
 # dot-harness
 
-**English** · [Русский](README.ru.md) · [Protocol](docs/protocol.md) · [Agent Skill](skills/dot-harness/SKILL.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md)
+**English** · [Русский](README.ru.md) · [Protocol](docs/protocol.md) · [Agent Skill](skills/dot-harness/SKILL.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Notes on X](https://x.com/Vladimir_Human)
 
 [![CI](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Vladimir-Human/dot-harness/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Vladimir-Human/dot-harness)](https://github.com/Vladimir-Human/dot-harness/releases) [![Node 24.15.0+, zero dependencies](https://img.shields.io/badge/Node-%3E%3D24.15.0%20%C2%B7%200%20deps-417e38)](package.json) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
